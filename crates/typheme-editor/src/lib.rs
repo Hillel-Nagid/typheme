@@ -8,7 +8,8 @@ mod session;
 
 pub use buffer::Buffer;
 pub use layout::{
-    LayoutEngine, LayoutProblem, ProblemKind, ShapedDoc, ShapedGlyph, ShapedLine,
+    LayoutEngine, LayoutProblem, ProblemKind, RasterPixmap, ShapedDoc, ShapedGlyph,
+    ShapedLine,
 };
 pub use selection::Selection;
 pub use session::{Edit, Session};
