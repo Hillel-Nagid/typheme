@@ -1,0 +1,22 @@
+[package]
+name = "typheme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "A native Typst writing app — bilingual-first, writing over IDE chrome."
+
+[[bin]]
+name = "typheme"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+typheme-ui.workspace = true
+typheme-editor.workspace = true
+typheme-preview.workspace = true
+typheme-typst.workspace = true

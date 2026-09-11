@@ -1,0 +1,11 @@
+[package]
+name = "typheme-typst"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "TypstBackend trait and M0 in-process stub."
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/typheme",
+    "crates/typheme-ui",
+    "crates/typheme-editor",
+    "crates/typheme-preview",
+    "crates/typheme-typst",
+]
+default-members = ["crates/typheme"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Hillel Nagid"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+ropey = "1.6"
+cosmic-text = "0.19"
+unicode-segmentation = "1.12"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+typheme-ui = { path = "crates/typheme-ui" }
+typheme-editor = { path = "crates/typheme-editor" }
+typheme-preview = { path = "crates/typheme-preview" }
+typheme-typst = { path = "crates/typheme-typst" }
