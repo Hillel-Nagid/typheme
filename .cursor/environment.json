@@ -1,0 +1,12 @@
+{
+  "name": "typheme",
+  "user": "ubuntu",
+  "install": "bash .cursor/install.sh",
+  "terminals": [
+    {
+      "name": "typheme-app",
+      "command": "bash .cursor/run-app.sh",
+      "description": "Runs the typheme iced GUI with software rendering on the platform X display (falls back to a headless Xvfb on :99)."
+    }
+  ]
+}
