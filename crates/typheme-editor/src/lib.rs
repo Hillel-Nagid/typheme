@@ -5,6 +5,7 @@ mod grapheme;
 mod layout;
 mod selection;
 mod session;
+mod typst_isolate;
 
 pub use buffer::Buffer;
 pub use layout::{
@@ -13,3 +14,4 @@ pub use layout::{
 };
 pub use selection::Selection;
 pub use session::{Edit, Session};
+pub use typst_isolate::{ltr_spans, with_ltr_isolates, IsolateKind, IsolateSpan};

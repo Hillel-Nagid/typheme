@@ -2,6 +2,8 @@ use std::path::Path;
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 
+use crate::typst_isolate::{self, is_bidi_isolate};
+
 /// Owns the cosmic-text font db, a reusable shaping buffer, and a glyph cache.
 pub struct LayoutEngine {
     font_system: FontSystem,
@@ -77,8 +79,9 @@ impl LayoutEngine {
         self.buffer.set_metrics(metrics);
         self.buffer.set_size(Some(width.max(1.0)), None);
         let attrs = Attrs::new().family(Family::Monospace);
+        let shaped = typst_isolate::with_ltr_isolates(text);
         self.buffer
-            .set_text(text, &attrs, Shaping::Advanced, None);
+            .set_text(&shaped, &attrs, Shaping::Advanced, None);
         self.buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -90,9 +93,15 @@ impl LayoutEngine {
                     .text
                     .get(glyph.start..glyph.end)
                     .unwrap_or("")
-                    .to_string();
+                    .chars()
+                    .filter(|ch| !is_bidi_isolate(*ch))
+                    .collect::<String>();
+                if cluster.is_empty() {
+                    continue;
+                }
                 let start_char = run.text[..glyph.start.min(run.text.len())]
                     .chars()
+                    .filter(|ch| !is_bidi_isolate(*ch))
                     .count();
                 let end_char = start_char + cluster.chars().count();
                 glyphs.push(ShapedGlyph {
@@ -361,6 +370,13 @@ impl ShapedDoc {
                     detail: format!("visual={visual:?}"),
                 });
             }
+            if visual.contains("x<2$$") || visual.contains("$$x<2") {
+                problems.push(LayoutProblem {
+                    line: line_i,
+                    kind: ProblemKind::MissingText,
+                    detail: format!("math dollars collapsed: visual={visual:?}"),
+                });
+            }
         }
         problems
     }
@@ -547,5 +563,54 @@ mod tests {
         if std::env::var("TYPHEME_DUMP_LAYOUT").is_ok() {
             eprintln!("{}", shape_sample().debug_dump());
         }
+    }
+
+    fn visual_of(text: &str) -> (String, String) {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape(text, WIDTH, 14.0);
+        let visual: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
+        (visual, doc.debug_dump())
+    }
+
+    #[test]
+    fn typst_math_dollars_stay_paired_in_hebrew() {
+        let (visual, dump) = visual_of("התנאי $x<2$ נשאר.");
+        assert!(
+            visual.contains("$x<2$"),
+            "expected isolated $x<2$, got {visual:?}\n{dump}"
+        );
+        assert!(
+            !visual.contains("x<2$$") && !visual.contains("$$x<2"),
+            "dollars collapsed: {visual:?}\n{dump}"
+        );
+    }
+
+    #[test]
+    fn typst_raw_and_hash_stay_ltr_in_hebrew() {
+        let (visual, dump) = visual_of("קוד `let x = 1` וגם #count(3).");
+        assert!(
+            visual.contains("`let x = 1`"),
+            "raw ticks split: {visual:?}\n{dump}"
+        );
+        assert!(
+            visual.contains("#count(3)"),
+            "hash call split: {visual:?}\n{dump}"
+        );
+    }
+
+    #[test]
+    fn bilingual_sample_keeps_math_dollar_pairs() {
+        let doc = shape_sample();
+        let dump = doc.debug_dump();
+        let joined: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
+        assert!(
+            joined.contains("$a^2 + b^2 = c^2$") || joined.contains("$a^2+b^2=c^2$"),
+            "sample math dollars split\n{dump}"
+        );
+        assert!(
+            joined.contains("$x<2$"),
+            "sample $x<2$ collapsed\n{dump}"
+        );
+        assert!(!joined.contains("x<2$$"), "sample still has x<2$$\n{dump}");
     }
 }
