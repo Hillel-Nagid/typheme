@@ -14,6 +14,7 @@ APT_PACKAGES=(
   libx11-dev
   libxkbcommon-dev
   libxkbcommon-x11-0
+  libxkbcommon-x11-dev
   libwayland-dev
   libxcursor1
   libxrandr2
