@@ -1,10 +1,12 @@
 use iced::window;
 use iced::{Element, Size, Task, Theme};
 
-use typheme_editor::Buffer;
+use typheme_editor::Session;
 use typheme_preview::PreviewState;
 use typheme_typst::InProcessBackend;
-use typheme_ui::{chrome_view, iced_theme, Chrome, ChromeMessage, Mode, Palette, PANE_MIN};
+use typheme_ui::{
+    chrome_view, iced_theme, Chrome, ChromeMessage, EditorCanvas, Mode, Palette, PANE_MIN,
+};
 
 const SAMPLE: &str = include_str!("../../../samples/bilingual-article.typ");
 
@@ -30,7 +32,9 @@ fn main() -> iced::Result {
 
 struct App {
     mode: Mode,
-    buffer: Buffer,
+    #[allow(dead_code)]
+    session: Session,
+    editor: EditorCanvas,
     preview: PreviewState,
     preview_visible: bool,
     _backend: InProcessBackend,
@@ -43,10 +47,14 @@ enum Message {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        let palette = Palette::for_mode(Mode::Light);
+        let session = Session::from_text(SAMPLE);
+        let editor = EditorCanvas::new(session.buffer().as_text(), palette.text_primary);
         (
             Self {
                 mode: Mode::Light,
-                buffer: Buffer::from_text(SAMPLE),
+                session,
+                editor,
                 preview: PreviewState::new(),
                 preview_visible: true,
                 _backend: InProcessBackend,
@@ -68,19 +76,17 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        chrome_view(Chrome {
-            palette: Palette::for_mode(self.mode),
-            tab_label: "bilingual-article.typ",
-            editor_placeholder: if self.buffer.is_empty() {
-                "Open a .typ document"
-            } else {
-                "BiDi editor lands in M0.1 — sample is loaded in the buffer."
+        chrome_view(
+            Chrome {
+                palette: Palette::for_mode(self.mode),
+                tab_label: "bilingual-article.typ",
+                preview_visible: self.preview_visible,
+                follow: self.preview.mode,
+                page: self.preview.page,
+                page_count: self.preview.page_count,
             },
-            preview_visible: self.preview_visible,
-            follow: self.preview.mode,
-            page: self.preview.page,
-            page_count: self.preview.page_count,
-        })
+            self.editor.view(),
+        )
         .map(Message::Chrome)
     }
 

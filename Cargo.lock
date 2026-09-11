@@ -3239,6 +3239,7 @@ name = "typheme-ui"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "typheme-editor",
  "typheme-preview",
 ]
 

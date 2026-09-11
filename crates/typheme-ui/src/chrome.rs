@@ -4,9 +4,9 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
 use typheme_preview::FollowMode;
 
 use crate::tokens::{
-    Palette, FONT_SIZE_EDITOR, FONT_SIZE_UI, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER,
-    SIZE_STATUS, SIZE_TABSTRIP, SIZE_TOPBAR, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET,
-    SPLIT_EDITOR, SPLIT_PREVIEW,
+    Palette, FONT_SIZE_UI, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
+    SIZE_TABSTRIP, SIZE_TOPBAR, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET, SPLIT_EDITOR,
+    SPLIT_PREVIEW,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -18,26 +18,25 @@ pub enum Message {
 pub struct Chrome<'a> {
     pub palette: Palette,
     pub tab_label: &'a str,
-    pub editor_placeholder: &'a str,
     pub preview_visible: bool,
     pub follow: FollowMode,
     pub page: u32,
     pub page_count: u32,
 }
 
-pub fn view(chrome: Chrome<'_>) -> Element<'_, Message> {
+pub fn view<'a>(chrome: Chrome<'a>, editor: Element<'a, Message>) -> Element<'a, Message> {
     let p = chrome.palette;
 
     let body: Element<'_, Message> = if chrome.preview_visible {
         row![
-            editor_pane(&chrome).width(Length::FillPortion(SPLIT_EDITOR)),
+            editor_pane(editor, p).width(Length::FillPortion(SPLIT_EDITOR)),
             hairline(p),
             preview_pane(&chrome).width(Length::FillPortion(SPLIT_PREVIEW)),
         ]
         .height(Fill)
         .into()
     } else {
-        row![editor_pane(&chrome).width(Fill)]
+        row![editor_pane(editor, p).width(Fill)]
             .height(Fill)
             .into()
     };
@@ -114,18 +113,12 @@ fn tab_strip<'a>(chrome: &Chrome<'a>) -> Element<'a, Message> {
     .into()
 }
 
-fn editor_pane<'a>(chrome: &Chrome<'a>) -> container::Container<'a, Message> {
-    let p = chrome.palette;
-    container(
-        text(chrome.editor_placeholder)
-            .size(FONT_SIZE_EDITOR)
-            .color(p.text_faint)
-            .font(iced::Font::MONOSPACE),
-    )
-    .padding(SPACE_EDITOR_PADDING)
-    .width(Fill)
-    .height(Fill)
-    .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE))
+fn editor_pane(editor: Element<'_, Message>, p: Palette) -> container::Container<'_, Message> {
+    container(editor)
+        .padding(SPACE_EDITOR_PADDING)
+        .width(Fill)
+        .height(Fill)
+        .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE))
 }
 
 fn preview_pane<'a>(chrome: &Chrome<'_>) -> container::Container<'a, Message> {
