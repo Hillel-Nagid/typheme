@@ -17,7 +17,7 @@ authors = ["Hillel Nagid"]
 rust-version = "1.88"
 
 [workspace.dependencies]
-iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ropey = "1.6"
 cosmic-text = "0.19"

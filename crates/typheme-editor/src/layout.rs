@@ -1,9 +1,14 @@
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
+use std::path::Path;
 
-/// Owns the cosmic-text font db and a reusable shaping buffer.
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+
+use crate::typst_isolate::{self, is_bidi_isolate};
+
+/// Owns the cosmic-text font db, a reusable shaping buffer, and a glyph cache.
 pub struct LayoutEngine {
     font_system: FontSystem,
     buffer: Buffer,
+    swash: SwashCache,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +53,15 @@ pub enum ProblemKind {
     MissingText,
 }
 
+/// RGBA pixmap produced by cosmic-text + swash. This is what the UI paints so
+/// Hebrew fallback fonts selected during shaping are the glyphs on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RasterPixmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 impl LayoutEngine {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
@@ -56,6 +70,7 @@ impl LayoutEngine {
         Self {
             font_system,
             buffer,
+            swash: SwashCache::new(),
         }
     }
 
@@ -64,8 +79,9 @@ impl LayoutEngine {
         self.buffer.set_metrics(metrics);
         self.buffer.set_size(Some(width.max(1.0)), None);
         let attrs = Attrs::new().family(Family::Monospace);
+        let shaped = typst_isolate::with_ltr_isolates(text);
         self.buffer
-            .set_text(text, &attrs, Shaping::Advanced, None);
+            .set_text(&shaped, &attrs, Shaping::Advanced, None);
         self.buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -77,9 +93,15 @@ impl LayoutEngine {
                     .text
                     .get(glyph.start..glyph.end)
                     .unwrap_or("")
-                    .to_string();
+                    .chars()
+                    .filter(|ch| !is_bidi_isolate(*ch))
+                    .collect::<String>();
+                if cluster.is_empty() {
+                    continue;
+                }
                 let start_char = run.text[..glyph.start.min(run.text.len())]
                     .chars()
+                    .filter(|ch| !is_bidi_isolate(*ch))
                     .count();
                 let end_char = start_char + cluster.chars().count();
                 glyphs.push(ShapedGlyph {
@@ -107,11 +129,142 @@ impl LayoutEngine {
             lines,
         }
     }
+
+    /// Shape `text` and rasterize every glyph, including Hebrew fallbacks.
+    pub fn rasterize(
+        &mut self,
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        color: [u8; 4],
+    ) -> RasterPixmap {
+        let doc = self.shape(text, width, font_size);
+        let content_h = doc
+            .lines
+            .last()
+            .map(|line| line.top + line.height)
+            .unwrap_or(doc.line_height);
+        let w = width.max(1.0).ceil() as u32;
+        let h = height.max(content_h).max(1.0).ceil() as u32;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let color = Color::rgba(color[0], color[1], color[2], color[3]);
+        self.buffer.draw(
+            &mut self.font_system,
+            &mut self.swash,
+            color,
+            |x, y, gw, gh, pixel| {
+                blit_rect(&mut pixels, [w, h], [x, y, gw as i32, gh as i32], pixel);
+            },
+        );
+        RasterPixmap {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
 }
 
 impl Default for LayoutEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn blit_rect(pixels: &mut [u8], canvas: [u32; 2], rect: [i32; 4], color: Color) {
+    let [width, height] = canvas;
+    let [x, y, gw, gh] = rect;
+    let (sr, sg, sb, sa) = color.as_rgba_tuple();
+    if sa == 0 {
+        return;
+    }
+    let src_a = f32::from(sa) / 255.0;
+    for dy in 0..gh {
+        let py = y + dy;
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        for dx in 0..gw {
+            let px = x + dx;
+            if px < 0 || px >= width as i32 {
+                continue;
+            }
+            let i = ((py as u32 * width + px as u32) * 4) as usize;
+            let dst_a = f32::from(pixels[i + 3]) / 255.0;
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            if out_a <= 0.0 {
+                continue;
+            }
+            let inv = dst_a * (1.0 - src_a);
+            pixels[i] = ((f32::from(sr) * src_a + f32::from(pixels[i]) * inv) / out_a) as u8;
+            pixels[i + 1] =
+                ((f32::from(sg) * src_a + f32::from(pixels[i + 1]) * inv) / out_a) as u8;
+            pixels[i + 2] =
+                ((f32::from(sb) * src_a + f32::from(pixels[i + 2]) * inv) / out_a) as u8;
+            pixels[i + 3] = (out_a * 255.0) as u8;
+        }
+    }
+}
+
+impl RasterPixmap {
+    pub fn ink_count(&self, min_alpha: u8) -> usize {
+        self.pixels
+            .chunks_exact(4)
+            .filter(|px| px[3] >= min_alpha)
+            .count()
+    }
+
+    /// Inclusive bounding box of pixels at or above `min_alpha`.
+    pub fn ink_bounds(&self, min_alpha: u8) -> Option<(u32, u32, u32, u32)> {
+        let mut min_x = self.width;
+        let mut min_y = self.height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut any = false;
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let i = ((y * self.width + x) * 4) as usize;
+                if self.pixels[i + 3] >= min_alpha {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        any.then_some((min_x, min_y, max_x, max_y))
+    }
+
+    pub fn ink_in_columns(&self, x0: u32, x1: u32, min_alpha: u8) -> usize {
+        let x1 = x1.min(self.width);
+        let x0 = x0.min(x1);
+        let mut count = 0;
+        for y in 0..self.height {
+            for x in x0..x1 {
+                let i = ((y * self.width + x) * 4) as usize;
+                if self.pixels[i + 3] >= min_alpha {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn write_ppm(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = Vec::with_capacity(self.pixels.len() / 4 * 3 + 64);
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
+        for px in self.pixels.chunks_exact(4) {
+            let a = f32::from(px[3]) / 255.0;
+            // Composite onto paper so empty cells stay readable.
+            let r = (f32::from(px[0]) * a + 247.0 * (1.0 - a)) as u8;
+            let g = (f32::from(px[1]) * a + 244.0 * (1.0 - a)) as u8;
+            let b = (f32::from(px[2]) * a + 238.0 * (1.0 - a)) as u8;
+            out.extend_from_slice(&[r, g, b]);
+        }
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&out)
     }
 }
 
@@ -215,6 +368,13 @@ impl ShapedDoc {
                     line: line_i,
                     kind: ProblemKind::ReversedLatin,
                     detail: format!("visual={visual:?}"),
+                });
+            }
+            if visual.contains("x<2$$") || visual.contains("$$x<2") {
+                problems.push(LayoutProblem {
+                    line: line_i,
+                    kind: ProblemKind::MissingText,
+                    detail: format!("math dollars collapsed: visual={visual:?}"),
                 });
             }
         }
@@ -341,5 +501,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn raster(text: &str, width: f32, height: f32) -> RasterPixmap {
+        let mut engine = LayoutEngine::new();
+        engine.rasterize(text, width, height, 14.0, [28, 25, 23, 255])
+    }
+
+    #[test]
+    fn hebrew_glyphs_produce_ink() {
+        let pixmap = raster("שלום", 400.0, 40.0);
+        let ink = pixmap.ink_count(24);
+        assert!(
+            ink > 80,
+            "Hebrew should rasterize real glyphs, got {ink} ink pixels"
+        );
+        let (min_x, _, max_x, _) = pixmap
+            .ink_bounds(24)
+            .expect("Hebrew ink bounds");
+        let center = (min_x + max_x) / 2;
+        assert!(
+            center > pixmap.width / 2,
+            "RTL Hebrew should sit on the right, center={center} width={}",
+            pixmap.width
+        );
+    }
+
+    #[test]
+    fn latin_glyphs_produce_ink_on_the_left() {
+        let pixmap = raster("Hello", 400.0, 40.0);
+        let ink = pixmap.ink_count(24);
+        assert!(ink > 80, "Latin should rasterize, got {ink} ink pixels");
+        let (min_x, _, max_x, _) = pixmap.ink_bounds(24).expect("Latin ink bounds");
+        let center = (min_x + max_x) / 2;
+        assert!(
+            center < pixmap.width / 2,
+            "LTR Latin should sit on the left, center={center} width={}",
+            pixmap.width
+        );
+    }
+
+    #[test]
+    fn bilingual_sample_has_hebrew_and_latin_ink() {
+        let pixmap = raster(SAMPLE, 640.0, 280.0);
+        let ink = pixmap.ink_count(24);
+        assert!(ink > 400, "sample should paint, got {ink} ink pixels");
+        let left = pixmap.ink_in_columns(0, 200, 24);
+        let right = pixmap.ink_in_columns(440, 640, 24);
+        assert!(
+            right > 40,
+            "RTL Hebrew should leave ink on the right, right={right} left={left}"
+        );
+        assert!(
+            left > 20,
+            "Latin / markup should leave ink on the left, left={left} right={right}"
+        );
+        if let Ok(dir) = std::env::var("TYPHEME_DUMP_RASTER") {
+            let path = std::path::Path::new(&dir).join("bilingual-article.ppm");
+            pixmap.write_ppm(&path).expect("dump raster");
+        }
+        if std::env::var("TYPHEME_DUMP_LAYOUT").is_ok() {
+            eprintln!("{}", shape_sample().debug_dump());
+        }
+    }
+
+    fn visual_of(text: &str) -> (String, String) {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape(text, WIDTH, 14.0);
+        let visual: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
+        (visual, doc.debug_dump())
+    }
+
+    #[test]
+    fn typst_math_dollars_stay_paired_in_hebrew() {
+        let (visual, dump) = visual_of("התנאי $x<2$ נשאר.");
+        assert!(
+            visual.contains("$x<2$"),
+            "expected isolated $x<2$, got {visual:?}\n{dump}"
+        );
+        assert!(
+            !visual.contains("x<2$$") && !visual.contains("$$x<2"),
+            "dollars collapsed: {visual:?}\n{dump}"
+        );
+    }
+
+    #[test]
+    fn typst_raw_and_hash_stay_ltr_in_hebrew() {
+        let (visual, dump) = visual_of("קוד `let x = 1` וגם #count(3).");
+        assert!(
+            visual.contains("`let x = 1`"),
+            "raw ticks split: {visual:?}\n{dump}"
+        );
+        assert!(
+            visual.contains("#count(3)"),
+            "hash call split: {visual:?}\n{dump}"
+        );
+    }
+
+    #[test]
+    fn bilingual_sample_keeps_math_dollar_pairs() {
+        let doc = shape_sample();
+        let dump = doc.debug_dump();
+        let joined: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
+        assert!(
+            joined.contains("$a^2 + b^2 = c^2$") || joined.contains("$a^2+b^2=c^2$"),
+            "sample math dollars split\n{dump}"
+        );
+        assert!(
+            joined.contains("$x<2$"),
+            "sample $x<2$ collapsed\n{dump}"
+        );
+        assert!(!joined.contains("x<2$$"), "sample still has x<2$$\n{dump}");
     }
 }
