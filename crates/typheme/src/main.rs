@@ -4,16 +4,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use iced::event::{self, Event};
+use iced::mouse;
 use iced::window;
-use iced::{Element, Size, Task, Theme, clipboard};
+use iced::{Element, Point, Size, Subscription, Task, Theme, clipboard};
 
+use iced::widget::Id;
+use iced::widget::operation;
+use iced::widget::scrollable::AbsoluteOffset;
 use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
     SidecarBackend, TypstBackend, TypstToolchain, discover, install_latest,
 };
-use iced::widget::operation;
-use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::Id;
 
 use typheme_ui::{
     Chrome, ChromeMessage, EDITOR_SCROLL_ID, EditorCanvas, EditorMessage, Message as UiMessage,
@@ -50,6 +52,7 @@ fn main() -> iced::Result {
 
     iced::application(App::new, App::update, App::view)
         .title("Typheme")
+        .subscription(App::subscription)
         .theme(App::theme)
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
@@ -71,6 +74,11 @@ struct App {
     compile_error: Option<String>,
     export_path: Option<PathBuf>,
     maximized: bool,
+    editor_ratio: f32,
+    split_dragging: bool,
+    body_width: f32,
+    pointer: Point,
+    resize: Option<ResizeDrag>,
     backend: Arc<Mutex<ProductionBackend>>,
     typst_version: String,
     latest_generation: Arc<AtomicU64>,
@@ -91,6 +99,10 @@ enum Message {
     ToolchainReady(Result<TypstToolchain, String>),
     PollDiagnostics,
     DraftSaved(Result<(), String>),
+    CursorAt(Point),
+    MouseReleased,
+    ResizeSize(Size),
+    ResizePosition(Option<Point>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +111,15 @@ enum WindowAction {
     Minimize,
     Maximize(bool),
     Close,
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    direction: window::Direction,
+    origin: Option<Point>,
+    origin_size: Option<Size>,
+    origin_position: Option<Point>,
+    released: bool,
 }
 
 impl App {
@@ -171,6 +192,11 @@ impl App {
             compile_error: None,
             export_path: None,
             maximized: false,
+            editor_ratio: 0.55,
+            split_dragging: false,
+            body_width: 0.0,
+            pointer: Point::ORIGIN,
+            resize: None,
             backend: Arc::new(Mutex::new(backend)),
             typst_version,
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -203,6 +229,80 @@ impl App {
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::DragWindow)) => {
                 return self.window_target(WindowAction::Drag);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ResizeWindow(direction))) => {
+                if !self.maximized {
+                    self.resize = Some(ResizeDrag {
+                        direction,
+                        origin: Some(self.pointer),
+                        origin_size: None,
+                        origin_position: None,
+                        released: false,
+                    });
+                    return self.probe_window();
+                }
+            }
+            Message::CursorAt(point) => {
+                self.pointer = point;
+                if self.resize.is_some() {
+                    return self.apply_resize(point);
+                }
+            }
+            Message::MouseReleased => {
+                self.split_dragging = false;
+                let finished = self.resize.is_some_and(|drag| {
+                    drag.origin_size.is_some() && drag.origin_position.is_some()
+                });
+                if finished {
+                    let task = self.apply_resize(self.pointer);
+                    self.resize = None;
+                    return task;
+                } else if let Some(drag) = &mut self.resize {
+                    drag.released = true;
+                }
+            }
+            Message::ResizeSize(size) => {
+                if let Some(drag) = &mut self.resize {
+                    drag.origin_size = Some(size);
+                    if drag.origin.is_none() {
+                        drag.origin = Some(self.pointer);
+                    }
+                    let released = drag.released;
+                    let task = self.apply_resize(self.pointer);
+                    if released {
+                        self.resize = None;
+                    }
+                    return task;
+                }
+            }
+            Message::ResizePosition(position) => {
+                if let Some(drag) = &mut self.resize {
+                    drag.origin_position = Some(position.unwrap_or(Point::ORIGIN));
+                    if drag.origin.is_none() {
+                        drag.origin = Some(self.pointer);
+                    }
+                    let released = drag.released;
+                    let task = self.apply_resize(self.pointer);
+                    if released {
+                        self.resize = None;
+                    }
+                    return task;
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::BeginSplitDrag)) => {
+                self.split_dragging = true;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragged(x))) => {
+                if self.body_width > 1.0 {
+                    self.editor_ratio = (x / self.body_width).clamp(0.05, 0.95);
+                    self.split_dragging = true;
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::EndSplitDrag)) => {
+                self.split_dragging = false;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::BodyResized(width))) => {
+                self.body_width = width;
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::MinimizeWindow)) => {
                 return self.window_target(WindowAction::Minimize);
@@ -294,6 +394,10 @@ impl App {
                 } = message
                 {
                     self.editor.set_viewport(offset_y, viewport_h);
+                    return Task::none();
+                }
+                if let EditorMessage::Viewport { width, height } = message {
+                    self.editor.set_layout_viewport(width, height);
                     return Task::none();
                 }
                 let text_changed = matches!(
@@ -434,6 +538,16 @@ impl App {
     }
 
     fn update_editor(&mut self, message: EditorMessage) -> Task<Message> {
+        if !matches!(
+            message,
+            EditorMessage::MoveVertical { .. }
+                | EditorMessage::MoveTo { .. }
+                | EditorMessage::Select { .. }
+                | EditorMessage::Scrolled { .. }
+                | EditorMessage::Viewport { .. }
+        ) {
+            self.editor.clear_sticky_x();
+        }
         match message {
             EditorMessage::MoveTo { caret, extend } => {
                 self.document_mut().session.move_caret_to(caret, extend);
@@ -497,7 +611,7 @@ impl App {
             EditorMessage::OpenFind => {
                 self.document_mut().find.open = true;
             }
-            EditorMessage::Scrolled { .. } => {}
+            EditorMessage::Scrolled { .. } | EditorMessage::Viewport { .. } => {}
         }
         Task::none()
     }
@@ -771,6 +885,85 @@ impl App {
         self.compile_error = None;
     }
 
+    fn subscription(_app: &Self) -> Subscription<Message> {
+        event::listen_with(|event, _status, _window| match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorAt(position))
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                Some(Message::MouseReleased)
+            }
+            _ => None,
+        })
+    }
+
+    fn probe_window(&self) -> Task<Message> {
+        window::oldest().then(|id| {
+            let Some(id) = id else {
+                return Task::none();
+            };
+            Task::batch([
+                window::size(id).map(Message::ResizeSize),
+                window::position(id).map(Message::ResizePosition),
+            ])
+        })
+    }
+
+    fn apply_resize(&self, cursor: Point) -> Task<Message> {
+        let Some(drag) = &self.resize else {
+            return Task::none();
+        };
+        let (Some(origin), Some(size), Some(pos)) =
+            (drag.origin, drag.origin_size, drag.origin_position)
+        else {
+            return Task::none();
+        };
+        let dx = cursor.x - origin.x;
+        let dy = cursor.y - origin.y;
+        let min_w = PANE_MIN * 2.0;
+        let min_h = 480.0;
+        let mut width = size.width;
+        let mut height = size.height;
+        let mut x = pos.x;
+        let mut y = pos.y;
+        match drag.direction {
+            window::Direction::East
+            | window::Direction::NorthEast
+            | window::Direction::SouthEast => width = (size.width + dx).max(min_w),
+            window::Direction::West
+            | window::Direction::NorthWest
+            | window::Direction::SouthWest => {
+                width = (size.width - dx).max(min_w);
+                x = pos.x + size.width - width;
+            }
+            window::Direction::North | window::Direction::South => {}
+        }
+        match drag.direction {
+            window::Direction::South
+            | window::Direction::SouthEast
+            | window::Direction::SouthWest => height = (size.height + dy).max(min_h),
+            window::Direction::North
+            | window::Direction::NorthEast
+            | window::Direction::NorthWest => {
+                height = (size.height - dy).max(min_h);
+                y = pos.y + size.height - height;
+            }
+            window::Direction::East | window::Direction::West => {}
+        }
+        let moved = (x - pos.x).abs() > 0.5 || (y - pos.y).abs() > 0.5;
+        window::oldest().then(move |id| {
+            let Some(id) = id else {
+                return Task::none();
+            };
+            let resize = window::resize(id, Size::new(width, height));
+            if moved {
+                Task::batch([resize, window::move_to(id, Point::new(x, y))])
+            } else {
+                resize
+            }
+        })
+    }
+
     fn window_target(&self, action: WindowAction) -> Task<Message> {
         window::oldest().map(move |id| Message::WindowTarget(action, id))
     }
@@ -813,6 +1006,9 @@ impl App {
                 page_count: self.document().preview.page_count,
                 zoom_percent: self.preview_canvas.zoom_percent(),
                 status,
+                editor_ratio: self.editor_ratio,
+                split_dragging: self.split_dragging,
+                body_width: self.body_width,
             },
             self.editor.view(),
             self.preview_canvas.view(),

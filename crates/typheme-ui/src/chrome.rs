@@ -1,14 +1,21 @@
-use iced::widget::{button, column, container, mouse_area, row, space, text, text_input};
+use iced::mouse;
+use iced::widget::{
+    button, column, container, mouse_area, row, sensor, space, stack, text, text_input,
+};
+use iced::window::Direction;
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
 
 use typheme_preview::FollowMode;
 
 use crate::Message as AppMessage;
 use crate::tokens::{
-    FONT_SIZE_UI, Palette, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
+    FONT_SIZE_UI, PANE_MIN, Palette, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
     SIZE_TABSTRIP, SIZE_TOPBAR, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET, SPLIT_EDITOR,
     SPLIT_PREVIEW,
 };
+
+const RESIZE_GRIP: f32 = 14.0;
+const SPLITTER_W: f32 = 8.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -33,6 +40,12 @@ pub enum Message {
     FindNext,
     ReplaceCurrent,
     CloseFind,
+    ResizeWindow(Direction),
+    BeginSplitDrag,
+    /// Pointer x within the editor/preview row.
+    SplitDragged(f32),
+    EndSplitDrag,
+    BodyResized(f32),
 }
 
 pub struct Chrome {
@@ -45,6 +58,9 @@ pub struct Chrome {
     pub page_count: u32,
     pub zoom_percent: u16,
     pub status: String,
+    pub editor_ratio: f32,
+    pub split_dragging: bool,
+    pub body_width: f32,
 }
 
 pub fn view<'a>(
@@ -55,17 +71,7 @@ pub fn view<'a>(
 ) -> Element<'a, AppMessage> {
     let p = chrome.palette;
 
-    let body: Element<'_, AppMessage> = if chrome.preview_visible {
-        row![
-            editor_pane(editor, p).width(Length::FillPortion(SPLIT_EDITOR)),
-            hairline(p),
-            preview_pane(&chrome, preview).width(Length::FillPortion(SPLIT_PREVIEW)),
-        ]
-        .height(Fill)
-        .into()
-    } else {
-        row![editor_pane(editor, p).width(Fill)].height(Fill).into()
-    };
+    let body = editor_preview_body(&chrome, editor, preview, p);
 
     let mut layout = column![title_bar(&chrome), tab_strip(&chrome)];
     if let Some(find) = find {
@@ -81,10 +87,156 @@ pub fn view<'a>(
         )
         .push(status_line(&chrome));
 
-    container(layout.width(Fill).height(Fill))
+    resize_frame(
+        container(layout.width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| fill(p.desk))
+            .into(),
+    )
+}
+
+fn editor_preview_body<'a>(
+    chrome: &Chrome,
+    editor: Element<'a, AppMessage>,
+    preview: Element<'a, AppMessage>,
+    p: Palette,
+) -> Element<'a, AppMessage> {
+    if !chrome.preview_visible {
+        return row![editor_pane(editor, p).width(Fill)].height(Fill).into();
+    }
+
+    let (editor_width, preview_width) = if chrome.body_width > 1.0 {
+        let min_pane = PANE_MIN.min(chrome.body_width * 0.4).max(1.0);
+        let max_pane = (chrome.body_width - SPLITTER_W - min_pane).max(min_pane);
+        let width = (chrome.body_width * chrome.editor_ratio).clamp(min_pane, max_pane);
+        (Length::Fixed(width), Fill)
+    } else {
+        (
+            Length::FillPortion(SPLIT_EDITOR),
+            Length::FillPortion(SPLIT_PREVIEW),
+        )
+    };
+    let panes = row![
+        editor_pane(editor, p).width(editor_width),
+        splitter(p),
+        preview_pane(chrome, preview).width(preview_width),
+    ]
+    .height(Fill);
+
+    let panes = if chrome.split_dragging {
+        stack![
+            panes,
+            mouse_area(space().width(Fill).height(Fill))
+                .on_move(|point| AppMessage::Chrome(Message::SplitDragged(point.x)))
+                .on_release(AppMessage::Chrome(Message::EndSplitDrag))
+                .interaction(mouse::Interaction::ResizingHorizontally),
+        ]
         .width(Fill)
         .height(Fill)
-        .style(move |_| fill(p.desk))
+    } else {
+        stack![panes].width(Fill).height(Fill)
+    };
+
+    sensor(panes)
+        .on_resize(|size| AppMessage::Chrome(Message::BodyResized(size.width)))
+        .into()
+}
+
+fn splitter<'a>(p: Palette) -> Element<'a, AppMessage> {
+    mouse_area(
+        container(
+            container(space::vertical())
+                .width(1)
+                .height(Fill)
+                .style(move |_| fill(p.hairline)),
+        )
+        .width(SPLITTER_W)
+        .height(Fill)
+        .align_x(Alignment::Center),
+    )
+    .on_press(AppMessage::Chrome(Message::BeginSplitDrag))
+    .on_release(AppMessage::Chrome(Message::EndSplitDrag))
+    .interaction(mouse::Interaction::ResizingHorizontally)
+    .into()
+}
+
+fn resize_frame<'a>(content: Element<'a, AppMessage>) -> Element<'a, AppMessage> {
+    let grip = Length::Fixed(RESIZE_GRIP);
+    column![
+        row![
+            resize_grip(
+                grip,
+                grip,
+                Direction::NorthWest,
+                mouse::Interaction::ResizingDiagonallyUp
+            ),
+            resize_grip(
+                Fill,
+                grip,
+                Direction::North,
+                mouse::Interaction::ResizingVertically
+            ),
+            resize_grip(
+                grip,
+                grip,
+                Direction::NorthEast,
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+        ]
+        .height(grip),
+        row![
+            resize_grip(
+                grip,
+                Fill,
+                Direction::West,
+                mouse::Interaction::ResizingHorizontally
+            ),
+            content,
+            resize_grip(
+                grip,
+                Fill,
+                Direction::East,
+                mouse::Interaction::ResizingHorizontally
+            ),
+        ]
+        .height(Fill),
+        row![
+            resize_grip(
+                grip,
+                grip,
+                Direction::SouthWest,
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+            resize_grip(
+                Fill,
+                grip,
+                Direction::South,
+                mouse::Interaction::ResizingVertically
+            ),
+            resize_grip(
+                grip,
+                grip,
+                Direction::SouthEast,
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+        ]
+        .height(grip),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+fn resize_grip<'a>(
+    width: Length,
+    height: Length,
+    direction: Direction,
+    interaction: mouse::Interaction,
+) -> Element<'a, AppMessage> {
+    mouse_area(space().width(width).height(height))
+        .on_press(AppMessage::Chrome(Message::ResizeWindow(direction)))
+        .interaction(interaction)
         .into()
 }
 
@@ -365,13 +517,6 @@ fn pill<'a>(
             ..button::Style::default()
         })
         .into()
-}
-
-fn hairline<'a>(p: Palette) -> container::Container<'a, AppMessage> {
-    container(space::vertical())
-        .width(1)
-        .height(Fill)
-        .style(move |_| fill(p.hairline))
 }
 
 fn fill(color: Color) -> container::Style {
