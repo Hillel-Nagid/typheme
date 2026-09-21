@@ -3,13 +3,15 @@ use std::path::Path;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 
 use crate::selection::{Affinity, Caret, Selection};
-use crate::typst_isolate::{self, IsolateKind, is_bidi_isolate};
+use crate::typst_isolate::{self, Carry, IsolateKind, is_bidi_isolate, isolate_line};
+use crate::view::ViewCache;
 
 /// Owns the cosmic-text font db, a reusable shaping buffer, and a glyph cache.
 pub struct LayoutEngine {
-    font_system: FontSystem,
-    buffer: Buffer,
-    swash: SwashCache,
+    pub(crate) font_system: FontSystem,
+    pub(crate) buffer: Buffer,
+    pub(crate) swash: SwashCache,
+    pub(crate) view: ViewCache,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +72,15 @@ pub enum ProblemKind {
     MissingText,
 }
 
+/// Shared inputs for viewport layout. Grouped so paint and hit-testing stay
+/// under the argument limit while still carrying the text generation.
+pub struct FrameInput<'a> {
+    pub text: &'a str,
+    pub epoch: u64,
+    pub width: f32,
+    pub font_size: f32,
+}
+
 /// RGBA pixmap produced by cosmic-text + swash. This is what the UI paints so
 /// Hebrew fallback fonts selected during shaping are the glyphs on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,65 +99,52 @@ impl LayoutEngine {
             font_system,
             buffer,
             swash: SwashCache::new(),
+            view: ViewCache::new(),
         }
     }
 
     pub fn shape(&mut self, text: &str, width: f32, font_size: f32) -> ShapedDoc {
         let metrics = Metrics::relative(font_size.max(1.0), 1.4);
-        self.buffer.set_metrics(metrics);
-        self.buffer.set_size(Some(width.max(1.0)), None);
-        let attrs = Attrs::new().family(Family::Monospace);
-        let shaped = typst_isolate::with_ltr_isolates(text);
-        self.buffer
-            .set_text(&shaped, &attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
-
-        let mut source_line_starts = vec![0usize];
-        for (char_i, ch) in text.chars().enumerate() {
-            if ch == '\n' {
-                source_line_starts.push(char_i + 1);
-            }
-        }
-
+        let parts: Vec<&str> = text.split('\n').collect();
         let mut lines = Vec::new();
-        for run in self.buffer.layout_runs() {
-            let mut glyphs = Vec::with_capacity(run.glyphs.len());
-            for glyph in run.glyphs {
-                let cluster = run
-                    .text
-                    .get(glyph.start..glyph.end)
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|ch| !is_bidi_isolate(*ch))
-                    .collect::<String>();
-                if cluster.is_empty() {
-                    continue;
-                }
-                let line_start = source_line_starts.get(run.line_i).copied().unwrap_or(0);
-                let start_char = line_start
-                    + run.text[..glyph.start.min(run.text.len())]
-                        .chars()
-                        .filter(|ch| !is_bidi_isolate(*ch))
-                        .count();
-                let end_char = start_char + cluster.chars().count();
-                glyphs.push(ShapedGlyph {
-                    x: glyph.x,
-                    y: run.line_top,
-                    w: glyph.w,
-                    level: glyph.level.number(),
-                    start_char,
-                    end_char,
-                    cluster,
+        let mut carry = Carry::None;
+        let mut char_base = 0usize;
+        let mut top = 0.0f32;
+        for (source_line, line) in parts.iter().copied().enumerate() {
+            let (isolated, next) = isolate_line(line, carry);
+            carry = next;
+            let rows = self.layout_rows(isolated.as_ref(), width, font_size, char_base, true, None);
+            if rows.is_empty() {
+                lines.push(ShapedLine {
+                    source_line,
+                    start_char: char_base,
+                    top,
+                    height: metrics.line_height,
+                    rtl: false,
+                    glyphs: Vec::new(),
                 });
+                top += metrics.line_height;
             }
-            lines.push(ShapedLine {
-                source_line: run.line_i,
-                start_char: source_line_starts.get(run.line_i).copied().unwrap_or(0),
-                top: run.line_top,
-                height: run.line_height,
-                rtl: run.rtl,
-                glyphs,
-            });
+            for row in rows {
+                let height = row.height;
+                let mut glyphs = row.glyphs;
+                for glyph in &mut glyphs {
+                    glyph.y = top;
+                }
+                lines.push(ShapedLine {
+                    source_line,
+                    start_char: char_base,
+                    top,
+                    height,
+                    rtl: row.rtl,
+                    glyphs,
+                });
+                top += height;
+            }
+            char_base += line.chars().count();
+            if source_line + 1 < parts.len() {
+                char_base += 1;
+            }
         }
 
         ShapedDoc {
@@ -157,10 +155,6 @@ impl LayoutEngine {
         }
     }
 
-    /// Shape `text` once with rich attrs and rasterize every glyph, including Hebrew fallbacks.
-    ///
-    /// Previously this shaped plain text (for height) then reshaped rich text for draw — two
-    /// full cosmic-text passes per pixmap. One rich pass is enough.
     pub fn rasterize(
         &mut self,
         text: &str,
@@ -169,86 +163,225 @@ impl LayoutEngine {
         font_size: f32,
         color: [u8; 4],
     ) -> RasterPixmap {
-        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
-        self.buffer.set_metrics(metrics);
-        self.buffer.set_size(Some(width.max(1.0)), None);
-        let color = Color::rgba(color[0], color[1], color[2], color[3]);
-        let shaped = typst_isolate::with_ltr_isolates(text);
-        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
-        let spans = syntax_spans(&shaped, &default_attrs);
-        self.buffer
-            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
-
-        let content_h = self
-            .buffer
-            .layout_runs()
-            .last()
-            .map(|run| run.line_top + run.line_height)
-            .unwrap_or(metrics.line_height);
-        let w = width.max(1.0).ceil() as u32;
-        let h = height.max(content_h).max(1.0).ceil() as u32;
-        let mut pixels = vec![0u8; w as usize * h as usize * 4];
-        self.buffer.draw(
-            &mut self.font_system,
-            &mut self.swash,
-            color,
-            |x, y, gw, gh, pixel| {
-                blit_rect(&mut pixels, [w, h], [x, y, gw as i32, gh as i32], pixel);
-            },
-        );
-        RasterPixmap {
-            width: w,
-            height: h,
-            pixels,
-        }
+        self.sync_view(text, 0, width, font_size);
+        self.exact_all_lines(text);
+        let content_h = self.view_content_height();
+        self.paint_view(text, 0.0, width, height.max(content_h), font_size, color)
     }
 
-    /// Rasterize only a vertical viewport while retaining document-space layout.
-    /// This keeps long documents off the synchronous keystroke paint path.
+    /// Rasterize one viewport. `epoch` is the caller's text generation: when it
+    /// matches the previous call, line indexing is reused and only the visible
+    /// lines are shaped.
     pub fn rasterize_window(
+        &mut self,
+        frame: FrameInput<'_>,
+        window_y: f32,
+        window_height: f32,
+        color: [u8; 4],
+    ) -> RasterPixmap {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.paint_view(
+            frame.text,
+            window_y,
+            frame.width,
+            window_height,
+            frame.font_size,
+            color,
+        )
+    }
+
+    pub fn content_height(&mut self, frame: FrameInput<'_>) -> f32 {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.view_content_height()
+    }
+
+    pub fn hit_test(&mut self, frame: FrameInput<'_>, x: f32, y: f32) -> Caret {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.hit_test_view(frame.text, x, y)
+    }
+
+    pub fn caret_rect(&mut self, frame: FrameInput<'_>, caret: Caret) -> TextRect {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.caret_rect_view(frame.text, caret)
+    }
+
+    pub fn move_visual(
+        &mut self,
+        frame: FrameInput<'_>,
+        caret: Caret,
+        direction: VisualDirection,
+    ) -> Caret {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.move_visual_view(frame.text, caret, direction)
+    }
+
+    pub fn move_vertical_at(
+        &mut self,
+        frame: FrameInput<'_>,
+        caret: Caret,
+        lines: i32,
+        preferred_x: f32,
+    ) -> Caret {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.move_vertical_view(frame.text, caret, lines, preferred_x)
+    }
+
+    pub fn selection_rects(
+        &mut self,
+        frame: FrameInput<'_>,
+        selection: Selection,
+        y0: f32,
+        y1: f32,
+    ) -> Vec<TextRect> {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.selection_rects_view(frame.text, selection.range(), y0, y1)
+    }
+
+    pub fn char_span_for_y(
+        &mut self,
+        frame: FrameInput<'_>,
+        y0: f32,
+        y1: f32,
+    ) -> std::ops::Range<usize> {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.char_span_view(y0, y1)
+    }
+
+    pub fn retained_pixel_capacity(&self) -> usize {
+        self.view.pixels_cap()
+    }
+
+    pub(crate) fn layout_rows(
         &mut self,
         text: &str,
         width: f32,
-        window_y: f32,
-        window_height: f32,
         font_size: f32,
-        color: [u8; 4],
-    ) -> RasterPixmap {
-        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
-        self.buffer.set_metrics(metrics);
-        self.buffer.set_size(Some(width.max(1.0)), None);
-        let color = Color::rgba(color[0], color[1], color[2], color[3]);
-        let shaped = typst_isolate::with_ltr_isolates(text);
-        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
-        let spans = syntax_spans(&shaped, &default_attrs);
-        self.buffer
-            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        line_start_char: usize,
+        with_clusters: bool,
+        color: Option<[u8; 4]>,
+    ) -> Vec<LineRow> {
+        self.layout_text(text, width, font_size, color);
+        let metrics_h = Metrics::relative(font_size.max(1.0), 1.4).line_height;
+        let mut rows = Vec::new();
+        for run in self.buffer.layout_runs() {
+            let prefix = filtered_prefix(run.text);
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for glyph in run.glyphs {
+                let start_b = glyph.start.min(run.text.len());
+                let end_b = glyph.end.min(run.text.len());
+                let start_local = prefix[start_b] as usize;
+                let end_local = prefix[end_b] as usize;
+                if start_local == end_local {
+                    continue;
+                }
+                let cluster = if with_clusters {
+                    run.text[start_b..end_b]
+                        .chars()
+                        .filter(|ch| !is_bidi_isolate(*ch))
+                        .collect()
+                } else {
+                    String::new()
+                };
+                glyphs.push(ShapedGlyph {
+                    x: glyph.x,
+                    y: 0.0,
+                    w: glyph.w,
+                    level: glyph.level.number(),
+                    start_char: line_start_char + start_local,
+                    end_char: line_start_char + end_local,
+                    cluster,
+                });
+            }
+            rows.push(LineRow {
+                height: run.line_height,
+                rtl: run.rtl,
+                glyphs,
+            });
+        }
+        if rows.is_empty() {
+            rows.push(LineRow {
+                height: metrics_h,
+                rtl: false,
+                glyphs: Vec::new(),
+            });
+        }
+        rows
+    }
 
-        let w = width.max(1.0).ceil() as u32;
-        let h = window_height.max(1.0).ceil() as u32;
-        let offset = window_y.max(0.0).floor() as i32;
-        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    pub(crate) fn draw_current(
+        &mut self,
+        color: [u8; 4],
+        pixels: &mut [u8],
+        canvas: [u32; 2],
+        y_offset: i32,
+    ) {
+        let color = Color::rgba(color[0], color[1], color[2], color[3]);
         self.buffer.draw(
             &mut self.font_system,
             &mut self.swash,
             color,
             |x, y, gw, gh, pixel| {
                 blit_rect(
-                    &mut pixels,
-                    [w, h],
-                    [x, y - offset, gw as i32, gh as i32],
+                    pixels,
+                    canvas,
+                    [x, y + y_offset, gw as i32, gh as i32],
                     pixel,
                 );
             },
         );
-        RasterPixmap {
-            width: w,
-            height: h,
-            pixels,
-        }
     }
+
+    fn layout_text(&mut self, text: &str, width: f32, font_size: f32, color: Option<[u8; 4]>) {
+        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        self.buffer.set_metrics(metrics);
+        self.buffer.set_size(Some(width.max(1.0)), None);
+        if let Some(rgba) = color {
+            let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+            let default_attrs = Attrs::new().family(Family::Monospace).color(color);
+            if text.is_empty() {
+                self.buffer
+                    .set_text(text, &default_attrs, Shaping::Advanced, None);
+            } else {
+                let spans = syntax_spans(text, &default_attrs);
+                self.buffer
+                    .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+            }
+        } else {
+            let attrs = Attrs::new().family(Family::Monospace);
+            self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        }
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+    }
+}
+
+pub(crate) struct LineRow {
+    pub height: f32,
+    pub rtl: bool,
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
+fn filtered_prefix(text: &str) -> Vec<u32> {
+    let mut prefix = vec![0u32; text.len() + 1];
+    let mut count = 0u32;
+    let mut index = 0usize;
+    while index < text.len() {
+        prefix[index] = count;
+        let ch = text[index..].chars().next().unwrap_or('\0');
+        let len = ch.len_utf8().max(1);
+        for byte in index + 1..index + len {
+            if byte < prefix.len() {
+                prefix[byte] = count;
+            }
+        }
+        if !is_bidi_isolate(ch) {
+            count += 1;
+        }
+        index += len;
+    }
+    if let Some(last) = prefix.last_mut() {
+        *last = count;
+    }
+    prefix
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +446,7 @@ impl Default for LayoutEngine {
     }
 }
 
-fn blit_rect(pixels: &mut [u8], canvas: [u32; 2], rect: [i32; 4], color: Color) {
+pub(crate) fn blit_rect(pixels: &mut [u8], canvas: [u32; 2], rect: [i32; 4], color: Color) {
     let [width, height] = canvas;
     let [x, y, gw, gh] = rect;
     let (sr, sg, sb, sa) = color.as_rgba_tuple();

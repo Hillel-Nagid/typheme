@@ -50,6 +50,178 @@ pub fn ltr_spans(text: &str) -> Vec<IsolateSpan> {
     spans
 }
 
+/// Open multiline construct at the start of a logical line.
+///
+/// Isolates never contain a newline, but a block comment or raw fence can, so a
+/// continuation line still needs to know it is inside one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carry {
+    None,
+    BlockComment,
+    Raw(u8),
+}
+
+impl Carry {
+    pub(crate) fn to_byte(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::BlockComment => 1,
+            Self::Raw(ticks) => ticks.saturating_add(2),
+        }
+    }
+
+    pub(crate) fn from_byte(byte: u8) -> Self {
+        match byte {
+            0 => Self::None,
+            1 => Self::BlockComment,
+            ticks => Self::Raw(ticks.saturating_sub(2)),
+        }
+    }
+}
+
+/// Isolate one logical line. `incoming` is the carry from the previous line.
+///
+/// Lines with no open span and no Typst trigger bytes borrow `line` unchanged.
+pub fn isolate_line<'a>(line: &'a str, incoming: Carry) -> (std::borrow::Cow<'a, str>, Carry) {
+    use std::borrow::Cow;
+    if incoming == Carry::None && !line_needs_scan(line) {
+        return (Cow::Borrowed(line), Carry::None);
+    }
+    let mut out = String::new();
+    let mut rest = line;
+    let mut carry = incoming;
+    loop {
+        match carry {
+            Carry::None => {
+                let next = outgoing_carry(rest);
+                let isolated = with_ltr_isolates(rest);
+                if out.is_empty() {
+                    if isolated == rest {
+                        return (Cow::Borrowed(line), next);
+                    }
+                    return (Cow::Owned(isolated), next);
+                }
+                out.push_str(&isolated);
+                return (Cow::Owned(out), next);
+            }
+            Carry::BlockComment if rest.is_empty() => {
+                return finish_carry(line, out, Carry::BlockComment);
+            }
+            Carry::Raw(_) if rest.is_empty() => {
+                return finish_carry(line, out, carry);
+            }
+            Carry::BlockComment => {
+                if let Some(rel) = rest.find("*/") {
+                    let end = rel + 2;
+                    push_wrapped(&mut out, &rest[..end]);
+                    rest = &rest[end..];
+                    carry = Carry::None;
+                } else {
+                    push_wrapped(&mut out, rest);
+                    return (Cow::Owned(out), Carry::BlockComment);
+                }
+            }
+            Carry::Raw(ticks) => {
+                let ticks = ticks.max(1) as usize;
+                let needle = "`".repeat(ticks);
+                if let Some(rel) = rest.find(&needle) {
+                    let end = rel + ticks;
+                    push_wrapped(&mut out, &rest[..end]);
+                    rest = &rest[end..];
+                    carry = Carry::None;
+                } else {
+                    push_wrapped(&mut out, rest);
+                    return (Cow::Owned(out), Carry::Raw(ticks as u8));
+                }
+            }
+        }
+    }
+}
+
+/// Carry at the end of `line` without building the isolated string.
+pub(crate) fn carry_after(line: &str, incoming: Carry) -> Carry {
+    match incoming {
+        Carry::None if !line_needs_scan(line) => Carry::None,
+        Carry::None => outgoing_carry(line),
+        Carry::BlockComment => match line.find("*/") {
+            Some(rel) => outgoing_carry(&line[rel + 2..]),
+            None => Carry::BlockComment,
+        },
+        Carry::Raw(ticks) => {
+            let ticks = ticks.max(1) as usize;
+            let needle = "`".repeat(ticks);
+            match line.find(&needle) {
+                Some(rel) => outgoing_carry(&line[rel + ticks..]),
+                None => Carry::Raw(ticks as u8),
+            }
+        }
+    }
+}
+
+fn finish_carry<'a>(
+    line: &'a str,
+    out: String,
+    carry: Carry,
+) -> (std::borrow::Cow<'a, str>, Carry) {
+    use std::borrow::Cow;
+    if out.is_empty() {
+        (Cow::Borrowed(line), carry)
+    } else {
+        (Cow::Owned(out), carry)
+    }
+}
+
+fn push_wrapped(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    out.push(LRI);
+    out.push_str(text);
+    out.push(PDI);
+}
+
+fn line_needs_scan(line: &str) -> bool {
+    line.bytes().any(|b| {
+        matches!(
+            b,
+            b'$' | b'`' | b'#' | b'<' | b'@' | b'/' | b'h' | b'w' | b'\\'
+        )
+    })
+}
+
+fn outgoing_carry(line: &str) -> Carry {
+    let Some(last) = ltr_spans(line).into_iter().last() else {
+        return Carry::None;
+    };
+    if last.range.end != line.len() {
+        return Carry::None;
+    }
+    match last.kind {
+        IsolateKind::Comment => {
+            let body = &line[last.range.start..];
+            if body.starts_with("/*") && !body.contains("*/") {
+                Carry::BlockComment
+            } else {
+                Carry::None
+            }
+        }
+        IsolateKind::Raw => {
+            let body = &line[last.range.start..];
+            let ticks = body.bytes().take_while(|byte| *byte == b'`').count();
+            if ticks == 0 {
+                return Carry::None;
+            }
+            let rest = &body[ticks..];
+            if rest.contains(&"`".repeat(ticks)) {
+                Carry::None
+            } else {
+                Carry::Raw(ticks as u8)
+            }
+        }
+        _ => Carry::None,
+    }
+}
+
 /// Insert LRI/PDI around each island. Isolates stay inside one line.
 pub fn with_ltr_isolates(text: &str) -> String {
     let spans = ltr_spans(text);
@@ -443,5 +615,31 @@ mod tests {
         let wrapped = with_ltr_isolates("ש $x<2$ ם");
         assert!(wrapped.contains(&format!("{LRI}$x<2${PDI}")));
         assert!(!wrapped.contains("x<2$$"));
+    }
+
+    fn stitch(text: &str) -> String {
+        let mut out = String::new();
+        let mut carry = Carry::None;
+        for (index, line) in text.split('\n').enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            let (isolated, next) = isolate_line(line, carry);
+            assert_eq!(next, carry_after(line, carry));
+            out.push_str(&isolated);
+            carry = next;
+        }
+        out
+    }
+
+    #[test]
+    fn per_line_isolates_match_the_full_document() {
+        let sample = include_str!("../../../samples/bilingual-article.typ");
+        assert_eq!(stitch(sample), with_ltr_isolates(sample));
+        let comment = "לפני /* הערה\nשורה פנימית\nסוף */ אחרי $x$";
+        assert_eq!(stitch(comment), with_ltr_isolates(comment));
+        let raw = "לפני ```typ\n#let x = 1\n``` אחרי";
+        assert_eq!(stitch(raw), with_ltr_isolates(raw));
+        assert_eq!(stitch("plain\nline"), with_ltr_isolates("plain\nline"));
     }
 }

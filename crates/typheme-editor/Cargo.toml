@@ -11,3 +11,4 @@ description = "Toolkit-agnostic BiDi editor controller (ropey + cosmic-text)."
 ropey.workspace = true
 cosmic-text.workspace = true
 unicode-segmentation.workspace = true
+memchr.workspace = true

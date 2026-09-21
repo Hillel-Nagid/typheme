@@ -11,7 +11,7 @@ use iced::widget::{Action, Canvas, Id, scrollable};
 use iced::{Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use typheme_editor::{
-    Caret, Diagnostic, LayoutEngine, Selection, ShapedDoc, TextRect, VisualDirection,
+    Caret, Diagnostic, FrameInput, LayoutEngine, Selection, TextRect, VisualDirection,
 };
 
 use crate::Message as AppMessage;
@@ -90,15 +90,7 @@ pub struct EditorCanvas {
     scroll_offset_y: Cell<f32>,
     viewport_height: Cell<f32>,
     vertical_goal_x: Cell<Option<f32>>,
-    /// Reused across hit-test / caret / selection paints within a frame.
-    shaped: RefCell<Option<CachedShape>>,
-}
-
-struct CachedShape {
-    text: String,
-    width: f32,
-    font_size: f32,
-    doc: ShapedDoc,
+    text_epoch: Cell<u64>,
 }
 
 impl EditorCanvas {
@@ -117,7 +109,7 @@ impl EditorCanvas {
             scroll_offset_y: Cell::new(0.0),
             viewport_height: Cell::new(600.0),
             vertical_goal_x: Cell::new(None),
-            shaped: RefCell::new(None),
+            text_epoch: Cell::new(1),
         }
     }
 
@@ -132,9 +124,19 @@ impl EditorCanvas {
         let text = text.into();
         if self.text != text {
             self.text = text;
+            self.text_epoch.set(self.text_epoch.get().wrapping_add(1));
             self.cache.clear();
-            self.shaped.borrow_mut().take();
         }
+        self.set_overlays(selection, diagnostics, spelling_issues, find_matches);
+    }
+
+    pub fn set_overlays(
+        &mut self,
+        selection: Selection,
+        diagnostics: &[Diagnostic],
+        spelling_issues: &[Range<usize>],
+        find_matches: &[Range<usize>],
+    ) {
         self.selection = selection;
         self.diagnostics.clear();
         self.diagnostics.extend_from_slice(diagnostics);
@@ -188,19 +190,51 @@ impl EditorCanvas {
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.move_visual(caret, direction))
+        self.engine.borrow_mut().move_visual(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+            direction,
+        )
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| {
-            let x = self
-                .vertical_goal_x
-                .get()
-                .unwrap_or_else(|| doc.caret_rect(caret).x);
-            self.vertical_goal_x.set(Some(x));
-            doc.move_vertical_at(caret, lines, x)
-        })
+        let x = match self.vertical_goal_x.get() {
+            Some(x) => x,
+            None => {
+                let x = self
+                    .engine
+                    .borrow_mut()
+                    .caret_rect(
+                        FrameInput {
+                            text: &self.text,
+                            epoch: self.text_epoch.get(),
+                            width,
+                            font_size: self.font_size,
+                        },
+                        caret,
+                    )
+                    .x;
+                self.vertical_goal_x.set(Some(x));
+                x
+            }
+        };
+        self.engine.borrow_mut().move_vertical_at(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+            lines,
+            x,
+        )
     }
 
     /// If the caret is outside the visible viewport, returns the absolute Y
@@ -211,7 +245,15 @@ impl EditorCanvas {
         if vh <= 1.0 {
             return None;
         }
-        let rect = self.with_shaped(width, |doc| doc.caret_rect(caret));
+        let rect = self.engine.borrow_mut().caret_rect(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+        );
         scroll_offset_for_rect(rect, self.scroll_offset_y.get(), vh)
     }
 
@@ -223,43 +265,25 @@ impl EditorCanvas {
 
     fn content_height(&self) -> f32 {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| {
-            doc.lines
-                .last()
-                .map(|line| line.top + line.height)
-                .unwrap_or(doc.line_height)
-                .max(doc.line_height)
+        self.engine.borrow_mut().content_height(FrameInput {
+            text: &self.text,
+            epoch: self.text_epoch.get(),
+            width,
+            font_size: self.font_size,
         })
     }
 
-    fn with_shaped<R>(&self, width: f32, f: impl FnOnce(&ShapedDoc) -> R) -> R {
-        let width = width.max(1.0);
-        {
-            let cache = self.shaped.borrow();
-            if let Some(cached) = cache.as_ref()
-                && cached.text == self.text
-                && (cached.width - width).abs() < 0.5
-                && (cached.font_size - self.font_size).abs() < 0.01
-            {
-                return f(&cached.doc);
-            }
-        }
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, width, self.font_size);
-        let mut cache = self.shaped.borrow_mut();
-        *cache = Some(CachedShape {
-            text: self.text.clone(),
-            width,
-            font_size: self.font_size,
-            doc,
-        });
-        f(&cache.as_ref().unwrap().doc)
-    }
-
     fn hit_test(&self, point: Point, width: f32) -> Caret {
-        self.with_shaped(width.max(1.0), |doc| doc.hit_test(point.x, point.y))
+        self.engine.borrow_mut().hit_test(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: width.max(1.0),
+                font_size: self.font_size,
+            },
+            point.x,
+            point.y,
+        )
     }
 
     fn paint_document(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
@@ -276,11 +300,14 @@ impl EditorCanvas {
             let window_y = (self.scroll_offset_y.get() - overscan).max(0.0);
             let window_height = self.viewport_height.get() + overscan * 2.0;
             let pixmap = self.engine.borrow_mut().rasterize_window(
-                &self.text,
-                bounds.width,
+                FrameInput {
+                    text: &self.text,
+                    epoch: self.text_epoch.get(),
+                    width: bounds.width,
+                    font_size: self.font_size,
+                },
                 window_y,
                 window_height,
-                self.font_size,
                 color,
             );
             if pixmap.width == 0 || pixmap.height == 0 {
@@ -298,9 +325,18 @@ impl EditorCanvas {
     }
 
     fn paint_selection(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rects = self.with_shaped(bounds.width.max(1.0), |doc| {
-            doc.selection_rects(self.selection)
-        });
+        let (y0, y1) = self.visible_y();
+        let rects = self.engine.borrow_mut().selection_rects(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: bounds.width.max(1.0),
+                font_size: self.font_size,
+            },
+            self.selection,
+            y0,
+            y1,
+        );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -313,13 +349,7 @@ impl EditorCanvas {
     }
 
     fn paint_find_matches(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let ranges = self.find_matches.clone();
-        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
-            ranges
-                .iter()
-                .flat_map(|range| doc.selection_rects(Selection::new(range.start, range.end)))
-                .collect()
-        });
+        let rects = self.overlay_rects(bounds.width, &self.find_matches);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -332,9 +362,15 @@ impl EditorCanvas {
     }
 
     fn paint_caret(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rect = self.with_shaped(bounds.width.max(1.0), |doc| {
-            doc.caret_rect(self.selection.head_caret())
-        });
+        let rect = self.engine.borrow_mut().caret_rect(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: bounds.width.max(1.0),
+                font_size: self.font_size,
+            },
+            self.selection.head_caret(),
+        );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = Path::rectangle(
             Point::new(rect.x, rect.y),
@@ -345,18 +381,12 @@ impl EditorCanvas {
     }
 
     fn paint_diagnostics(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let diagnostics = self.diagnostics.clone();
-        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
-            diagnostics
-                .iter()
-                .flat_map(|diagnostic| {
-                    doc.selection_rects(Selection::new(
-                        diagnostic.range.start,
-                        diagnostic.range.end,
-                    ))
-                })
-                .collect()
-        });
+        let ranges: Vec<Range<usize>> = self
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.range.clone())
+            .collect();
+        let rects = self.overlay_rects(bounds.width, &ranges);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             let y = rect.y + rect.height - 1.0;
@@ -380,13 +410,7 @@ impl EditorCanvas {
     }
 
     fn paint_spelling(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let ranges = self.spelling_issues.clone();
-        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
-            ranges
-                .iter()
-                .flat_map(|range| doc.selection_rects(Selection::new(range.start, range.end)))
-                .collect()
-        });
+        let rects = self.overlay_rects(bounds.width, &self.spelling_issues);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             let y = rect.y + rect.height - 1.0;
@@ -407,6 +431,47 @@ impl EditorCanvas {
             }
         }
         frame.into_geometry()
+    }
+
+    fn visible_y(&self) -> (f32, f32) {
+        let y0 = self.scroll_offset_y.get();
+        let y1 = y0 + self.viewport_height.get() + 64.0;
+        (y0, y1)
+    }
+
+    fn overlay_rects(&self, width: f32, ranges: &[Range<usize>]) -> Vec<TextRect> {
+        let (y0, y1) = self.visible_y();
+        let width = width.max(1.0);
+        let epoch = self.text_epoch.get();
+        let font_size = self.font_size;
+        let mut engine = self.engine.borrow_mut();
+        let span = engine.char_span_for_y(
+            FrameInput {
+                text: &self.text,
+                epoch,
+                width,
+                font_size,
+            },
+            y0,
+            y1,
+        );
+        let start = ranges.partition_point(|range| range.end <= span.start);
+        let end = start + ranges[start..].partition_point(|range| range.start < span.end);
+        let mut rects = Vec::new();
+        for range in &ranges[start..end] {
+            rects.extend(engine.selection_rects(
+                FrameInput {
+                    text: &self.text,
+                    epoch,
+                    width,
+                    font_size,
+                },
+                Selection::new(range.start, range.end),
+                y0,
+                y1,
+            ));
+        }
+        rects
     }
 }
 

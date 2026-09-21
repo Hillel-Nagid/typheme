@@ -85,7 +85,7 @@ impl Document {
 
     pub fn update_find(&mut self, query: String) {
         self.find.query = query;
-        self.find.matches = find_char_ranges(&self.session.buffer().as_text(), &self.find.query);
+        self.find.matches = self.session.buffer().find_all(&self.find.query);
         self.find.current = self
             .find
             .current
@@ -252,18 +252,6 @@ impl SavePayload {
         let _ = std::fs::remove_file(backup);
         Ok(self.path)
     }
-}
-
-fn find_char_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    text.match_indices(query)
-        .map(|(byte, matched)| {
-            let start = text[..byte].chars().count();
-            start..start + matched.chars().count()
-        })
-        .collect()
 }
 
 fn new_draft_id() -> String {

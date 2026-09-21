@@ -85,6 +85,7 @@ struct App {
     lsp: Option<LspClient>,
     lsp_pair: String,
     draft_versions: Arc<Mutex<HashMap<String, u64>>>,
+    editor_source: (usize, u64),
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +184,7 @@ impl App {
             || "LSP unavailable".into(),
             |client| client.pair_identity.clone(),
         );
+        let editor_source = (0, documents[0].session.version());
         let mut app = Self {
             mode: Mode::Light,
             documents,
@@ -205,6 +207,7 @@ impl App {
             lsp,
             lsp_pair,
             draft_versions: Arc::new(Mutex::new(HashMap::new())),
+            editor_source,
         };
         app.sync_lsp();
         let task = app.schedule_compile(Duration::ZERO);
@@ -741,7 +744,8 @@ impl App {
     }
 
     fn sync_editor(&mut self) {
-        let text = self.document().session.buffer().as_text();
+        let version = self.document().session.version();
+        let source = (self.active_document, version);
         let selection = self.document().session.selection();
         let diagnostics = self.document().session.diagnostics().to_vec();
         let spelling = self
@@ -751,8 +755,15 @@ impl App {
             .map(|issue| issue.range.clone())
             .collect::<Vec<_>>();
         let find_matches = self.document().find.matches.clone();
-        self.editor
-            .set_document(text, selection, &diagnostics, &spelling, &find_matches);
+        if self.editor_source != source {
+            let text = self.document().session.buffer().as_text();
+            self.editor
+                .set_document(text, selection, &diagnostics, &spelling, &find_matches);
+            self.editor_source = source;
+        } else {
+            self.editor
+                .set_overlays(selection, &diagnostics, &spelling, &find_matches);
+        }
     }
 
     fn ensure_caret_visible(&self) -> Task<Message> {
