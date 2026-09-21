@@ -228,11 +228,16 @@ pub fn with_ltr_isolates(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + spans.len() * LRI.len_utf8() * 2);
     let mut last = 0;
     for span in spans {
-        out.push_str(&text[last..span.range.start]);
+        let start = floor_char_boundary(text, span.range.start);
+        let end = floor_char_boundary(text, span.range.end.min(text.len()));
+        if start < last || end <= start {
+            continue;
+        }
+        out.push_str(&text[last..start]);
         out.push(LRI);
-        out.push_str(&text[span.range.start..span.range.end]);
+        out.push_str(&text[start..end]);
         out.push(PDI);
-        last = span.range.end;
+        last = end;
     }
     out.push_str(&text[last..]);
     out
@@ -240,30 +245,53 @@ pub fn with_ltr_isolates(text: &str) -> String {
 
 fn split_span_on_newlines(text: &str, span: IsolateSpan) -> Vec<IsolateSpan> {
     let IsolateSpan { range, kind } = span;
+    let end = floor_char_boundary(text, range.end.min(text.len()));
+    let start = ceil_char_boundary(text, range.start.min(end));
+    if start >= end {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut start = range.start;
-    let mut idx = range.start;
-    while idx < range.end {
-        let ch = text[idx..].chars().next().unwrap();
+    let mut span_start = start;
+    let mut idx = start;
+    while idx < end {
+        let Some(ch) = text.get(idx..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         let len = ch.len_utf8();
         if ch == '\n' || ch == '\r' {
-            if idx > start {
+            if idx > span_start {
                 out.push(IsolateSpan {
-                    range: start..idx,
+                    range: span_start..idx,
                     kind,
                 });
             }
-            start = idx + len;
+            span_start = idx + len;
         }
         idx += len;
     }
-    if range.end > start {
+    if end > span_start {
         out.push(IsolateSpan {
-            range: start..range.end,
+            range: span_start..end,
             kind,
         });
     }
     out
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 fn scan_at(text: &str, i: usize) -> Option<IsolateSpan> {
@@ -641,5 +669,17 @@ mod tests {
         let raw = "לפני ```typ\n#let x = 1\n``` אחרי";
         assert_eq!(stitch(raw), with_ltr_isolates(raw));
         assert_eq!(stitch("plain\nline"), with_ltr_isolates("plain\nline"));
+    }
+
+    #[test]
+    fn split_span_tolerates_truncated_utf8_ranges() {
+        // Mid-char indices must not panic when a corrupt range reaches the splitter.
+        let text = "שלום";
+        let span = IsolateSpan {
+            range: 1..text.len(),
+            kind: IsolateKind::Raw,
+        };
+        let _ = split_span_on_newlines(text, span);
+        let _ = with_ltr_isolates("```\nשלום\n```");
     }
 }

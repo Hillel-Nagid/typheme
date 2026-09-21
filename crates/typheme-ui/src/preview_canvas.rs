@@ -153,6 +153,27 @@ impl PreviewCanvas {
         (self.zoom * 100.0).round() as u16
     }
 
+    pub fn zoom_actual_size(&mut self) {
+        let fit = self.fit_scale();
+        if fit > 0.01 {
+            self.set_zoom(1.0 / fit);
+        }
+    }
+
+    fn fit_scale(&self) -> f32 {
+        let padding = 16.0;
+        let vw = self.viewport_width.get().max(1.0);
+        if self.pages.is_empty() {
+            return 1.0;
+        }
+        let max_width = self
+            .pages
+            .iter()
+            .map(|(_, size)| size.width)
+            .fold(1.0, f32::max);
+        ((vw - padding * 2.0).max(1.0) / max_width).max(0.01)
+    }
+
     /// Scroll highlight into view after Live forward-search / caret follow.
     pub fn scroll_offset_for_highlight(&self) -> Option<f32> {
         if self.follow.is_frozen() {
@@ -327,6 +348,12 @@ impl canvas::Program<AppMessage> for &PreviewCanvas {
             for ((handle, page_size), origin) in self.pages.iter().zip(&origins) {
                 let origin = Point::new(origin.x, origin.y - frozen_offset);
                 let size = Size::new(page_size.width * scale, page_size.height * scale);
+                // Skip pages outside the visible viewport; keep full page list intact.
+                let top = origin.y;
+                let bottom = top + size.height;
+                if bottom < -size.height || top > bounds.height + size.height {
+                    continue;
+                }
                 frame.draw_image(
                     Rectangle::new(origin, size),
                     Image::new(handle.clone())

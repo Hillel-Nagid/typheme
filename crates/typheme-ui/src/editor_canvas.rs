@@ -91,6 +91,8 @@ pub struct EditorCanvas {
     viewport_height: Cell<f32>,
     vertical_goal_x: Cell<Option<f32>>,
     text_epoch: Cell<u64>,
+    keyboard_enabled: Cell<bool>,
+    flash: Cell<Option<(usize, usize)>>,
 }
 
 impl EditorCanvas {
@@ -110,6 +112,8 @@ impl EditorCanvas {
             viewport_height: Cell::new(600.0),
             vertical_goal_x: Cell::new(None),
             text_epoch: Cell::new(1),
+            keyboard_enabled: Cell::new(true),
+            flash: Cell::new(None),
         }
     }
 
@@ -144,6 +148,15 @@ impl EditorCanvas {
         self.spelling_issues.extend_from_slice(spelling_issues);
         self.find_matches.clear();
         self.find_matches.extend_from_slice(find_matches);
+    }
+
+    pub fn set_keyboard_enabled(&self, enabled: bool) {
+        self.keyboard_enabled.set(enabled);
+    }
+
+    pub fn flash_range(&self, range: Option<(usize, usize)>) {
+        self.flash.set(range);
+        self.cache.clear();
     }
 
     pub fn set_color(&mut self, color: Color) {
@@ -356,6 +369,19 @@ impl EditorCanvas {
                 Point::new(rect.x, rect.y),
                 Size::new(rect.width, rect.height),
                 Color::from_rgba(0.95, 0.70, 0.18, 0.20),
+            );
+        }
+        frame.into_geometry()
+    }
+
+    fn paint_flash(&self, renderer: &Renderer, bounds: Rectangle, range: Range<usize>) -> Geometry {
+        let rects = self.overlay_rects(bounds.width, &[range]);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for rect in rects {
+            frame.fill_rectangle(
+                Point::new(rect.x, rect.y),
+                Size::new(rect.width.max(8.0), rect.height),
+                Color::from_rgba(0.06, 0.36, 0.38, 0.18),
             );
         }
         frame.into_geometry()
@@ -574,7 +600,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 modifiers,
                 text,
                 ..
-            }) if state.focused => {
+            }) if state.focused && self.keyboard_enabled.get() => {
                 let extend = modifiers.shift();
                 let command = modifiers.command();
                 if !matches!(
@@ -697,7 +723,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 }
             }
             canvas::Event::InputMethod(iced::advanced::input_method::Event::Commit(text))
-                if state.focused =>
+                if state.focused && self.keyboard_enabled.get() =>
             {
                 publish(Message::Insert(text.clone()))
             }
@@ -727,6 +753,11 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         }
         if !self.spelling_issues.is_empty() {
             layers.push(self.paint_spelling(renderer, bounds));
+        }
+        if let Some((start, end)) = self.flash.get()
+            && end > start
+        {
+            layers.push(self.paint_flash(renderer, bounds, start..end));
         }
         if state.focused && !self.selection.has_range() {
             layers.push(self.paint_caret(renderer, bounds));

@@ -17,15 +17,18 @@ use typheme_typst::{
 };
 
 use typheme_ui::{
-    Chrome, ChromeMessage, DrawerMode, EDITOR_SCROLL_ID, EditorCanvas, EditorMessage,
-    Message as UiMessage, Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette, PreviewCanvas,
-    PreviewMessage, chrome_view, find_bar, iced_theme,
+    Chrome, ChromeAction, ChromeMessage, DiagRow, DrawerMode, EDITOR_SCROLL_ID, EditorCanvas,
+    EditorMessage, MenuId, Message as UiMessage, Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette,
+    PreviewCanvas, PreviewMessage, chrome_view, find_bar, first_command, iced_theme,
 };
 
 const SAMPLE: &str = include_str!("../../../samples/bilingual-article.typ");
 
+static STARTUP_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
 mod document;
 mod lsp;
+mod shell;
 
 use document::Document;
 use lsp::LspClient;
@@ -41,6 +44,15 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    let startup_file = args
+        .next()
+        .map(std::path::PathBuf::from)
+        .filter(|path| is_openable_document(path));
+    if !shell::claim_or_forward(startup_file.clone()) {
+        return Ok(());
+    }
+    shell::start_listener();
+    STARTUP_FILE.set(startup_file).ok();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -50,17 +62,30 @@ fn main() -> iced::Result {
         .init();
 
     iced::application(App::new, App::update, App::view)
-        .title("Typheme")
+        .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(PANE_MIN * 2.0, 480.0)),
             position: window::Position::Centered,
-            decorations: false,
+            icon: window_icon(),
             ..window::Settings::default()
         })
         .run()
+}
+
+fn window_icon() -> Option<window::Icon> {
+    window::icon::from_file_data(include_bytes!("../assets/typheme-32.png"), None).ok()
+}
+
+/// Open only real files — preferably `.typ`. Directories and missing paths are ignored.
+fn is_openable_document(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
 }
 
 struct App {
@@ -86,6 +111,22 @@ struct App {
     lsp_pair: String,
     draft_versions: Arc<Mutex<HashMap<String, u64>>>,
     editor_source: (usize, u64),
+    menu: Option<MenuId>,
+    recent: Vec<PathBuf>,
+    command_palette: bool,
+    command_query: String,
+    diagnostics_open: bool,
+    diagnostics_height: f32,
+    diagnostic_filter: String,
+    diagnostic_selected: usize,
+    diagnostics_focused: bool,
+    about: bool,
+    diagnostics_drag: Option<(Option<f32>, f32)>,
+    split: f32,
+    drawer_width: f32,
+    window_width: f32,
+    split_drag: bool,
+    drawer_drag: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +148,9 @@ enum Message {
         issues: Vec<typheme_editor::SpellingIssue>,
     },
     DraftSaved(Result<(), String>),
+    ClearFlash,
+    PollExternalOpen,
+    Resized(Size),
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +172,11 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let palette = Palette::for_mode(Mode::Light);
         let mut documents = Document::recover_drafts().unwrap_or_default();
-        if documents.is_empty() {
+        if let Some(path) = STARTUP_FILE.get().cloned().flatten()
+            && let Ok(document) = Document::open(&path)
+        {
+            documents = vec![document];
+        } else if documents.is_empty() {
             documents.push(Document::from_text(SAMPLE, None));
         }
         let editor = EditorCanvas::new(
@@ -208,7 +256,26 @@ impl App {
             lsp_pair,
             draft_versions: Arc::new(Mutex::new(HashMap::new())),
             editor_source,
+            menu: None,
+            recent: Vec::new(),
+            command_palette: false,
+            command_query: String::new(),
+            diagnostics_open: false,
+            diagnostics_height: 220.0,
+            diagnostic_filter: String::new(),
+            diagnostic_selected: 0,
+            diagnostics_focused: false,
+            about: false,
+            diagnostics_drag: None,
+            split: 0.55,
+            drawer_width: 220.0,
+            window_width: 1280.0,
+            split_drag: false,
+            drawer_drag: false,
         };
+        if let Some(path) = app.document().path.clone() {
+            app.record_recent(path);
+        }
         app.sync_lsp();
         let task = app.schedule_compile(Duration::ZERO);
         (
@@ -224,8 +291,70 @@ impl App {
                 let alt = modifiers.alt();
                 let shift = modifiers.shift();
                 return match key.as_ref() {
+                    Key::Named(Named::Escape) if self.command_palette => {
+                        self.command_palette = false;
+                        self.command_query.clear();
+                        Task::none()
+                    }
+                    Key::Named(Named::Escape) if self.menu.is_some() => {
+                        self.menu = None;
+                        Task::none()
+                    }
+                    Key::Named(Named::Escape) if self.about => {
+                        self.about = false;
+                        Task::none()
+                    }
+                    Key::Named(Named::Escape) if self.diagnostics_focused => {
+                        self.diagnostics_focused = false;
+                        self.diagnostics_open = false;
+                        Task::none()
+                    }
                     Key::Named(Named::Escape) if self.focus_mode => {
                         self.toggle_focus();
+                        Task::none()
+                    }
+                    Key::Named(Named::ArrowUp) if self.diagnostics_focused => {
+                        self.diagnostic_selected = self.diagnostic_selected.saturating_sub(1);
+                        Task::none()
+                    }
+                    Key::Named(Named::ArrowDown) if self.diagnostics_focused => {
+                        let last = self
+                            .document()
+                            .session
+                            .diagnostics()
+                            .len()
+                            .saturating_sub(1);
+                        self.diagnostic_selected =
+                            self.diagnostic_selected.saturating_add(1).min(last);
+                        Task::none()
+                    }
+                    Key::Named(Named::Enter) if self.diagnostics_focused => {
+                        self.jump_selected_diagnostic()
+                    }
+                    Key::Character(value)
+                        if command && shift && !alt && value.eq_ignore_ascii_case("m") =>
+                    {
+                        self.toggle_diagnostics()
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("k") =>
+                    {
+                        self.command_palette = !self.command_palette;
+                        if !self.command_palette {
+                            self.command_query.clear();
+                        }
+                        Task::none()
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("p") =>
+                    {
+                        self.preview_visible = !self.preview_visible;
+                        Task::none()
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("h") =>
+                    {
+                        self.document_mut().find.open = true;
                         Task::none()
                     }
                     Key::Character(value)
@@ -438,6 +567,66 @@ impl App {
                 self.document_mut().find.open = false;
                 self.sync_editor();
             }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::Menu(id))) => {
+                self.menu = Some(id);
+                self.command_palette = false;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::CloseMenu)) => {
+                self.menu = None;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::MenuAction(action))) => {
+                self.menu = None;
+                self.command_palette = false;
+                self.command_query.clear();
+                return self.run_menu_action(action);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleDiagnostics)) => {
+                return self.toggle_diagnostics();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::CloseDiagnostics)) => {
+                self.diagnostics_open = false;
+                self.diagnostics_focused = false;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticFilter(query))) => {
+                self.diagnostic_filter = query;
+                self.diagnostic_selected = 0;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::JumpDiagnostic(offset))) => {
+                return self.jump_diagnostic(offset);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticsDragStart)) => {
+                self.diagnostics_drag = Some((None, self.diagnostics_height));
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticsDrag(y))) => {
+                if let Some((anchor, start)) = self.diagnostics_drag {
+                    let anchor = anchor.unwrap_or(y);
+                    self.diagnostics_drag = Some((Some(anchor), start));
+                    self.diagnostics_height = (start + anchor - y).clamp(160.0, 420.0);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticsDragEnd)) => {
+                self.diagnostics_drag = None;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::CommandQuery(query))) => {
+                self.command_query = query;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleCommandPalette)) => {
+                self.command_palette = !self.command_palette;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::CloseCommandPalette)) => {
+                self.command_palette = false;
+                self.command_query.clear();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::RunPalette)) => {
+                if let Some(action) = first_command(&self.command_query) {
+                    self.command_palette = false;
+                    self.command_query.clear();
+                    return self.run_menu_action(action);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DismissAbout)) => {
+                self.about = false;
+            }
             Message::Ui(UiMessage::Preview(PreviewMessage::Scrolled {
                 offset_y,
                 viewport_w,
@@ -555,6 +744,9 @@ impl App {
             }
             Message::DocumentOpened(result) => match *result {
                 Ok(Some(document)) => {
+                    if let Some(path) = document.path.clone() {
+                        self.record_recent(path);
+                    }
                     self.add_document(document);
                     return self.schedule_compile(Duration::ZERO);
                 }
@@ -562,6 +754,7 @@ impl App {
                 Err(error) => self.compile_error = Some(error),
             },
             Message::DocumentSaved(Ok(Some(path))) => {
+                self.record_recent(path.clone());
                 self.document_mut().saved(path);
                 self.compile_error = None;
             }
@@ -638,6 +831,53 @@ impl App {
             Message::DraftSaved(Ok(())) => {}
             Message::DraftSaved(Err(error)) => {
                 self.compile_error = Some(format!("Autosave error: {error}"));
+            }
+            Message::ClearFlash => self.editor.flash_range(None),
+            Message::PollExternalOpen => {
+                let paths = shell::take_incoming();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let mut task = Task::none();
+                for path in paths.into_iter().filter(|path| is_openable_document(path)) {
+                    let open = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || Document::open(path))
+                                .await
+                                .map_err(|error| format!("open worker failed: {error}"))?
+                                .map(Some)
+                                .map_err(|error| format!("could not open document: {error}"))
+                        },
+                        |result| Message::DocumentOpened(Box::new(result)),
+                    );
+                    task = Task::batch([task, open]);
+                }
+                return task;
+            }
+            Message::Resized(size) => {
+                self.window_width = size.width.max(1.0);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragStart)) => {
+                self.split_drag = true;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDrag(x))) => {
+                if self.split_drag {
+                    self.split = (x / self.window_width).clamp(0.28, 0.72);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragEnd)) => {
+                self.split_drag = false;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeStart)) => {
+                self.drawer_drag = true;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdge(x))) => {
+                if self.drawer_drag {
+                    self.drawer_width = x.clamp(160.0, 380.0);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeEnd)) => {
+                self.drawer_drag = false;
             }
         }
         Task::none()
@@ -1057,6 +1297,171 @@ impl App {
             self.preview_visible = false;
             self.drawer = None;
             self.symbol_picker = false;
+            self.command_palette = false;
+            self.diagnostics_open = false;
+            self.diagnostics_focused = false;
+            self.menu = None;
+        }
+    }
+
+    fn toggle_diagnostics(&mut self) -> Task<Message> {
+        self.diagnostics_open = !self.diagnostics_open;
+        self.diagnostics_focused = self.diagnostics_open;
+        self.menu = None;
+        Task::none()
+    }
+
+    fn jump_selected_diagnostic(&mut self) -> Task<Message> {
+        let rows = self.diagnostic_listing();
+        let Some(row) = rows.get(self.diagnostic_selected) else {
+            return Task::none();
+        };
+        let offset = row.offset;
+        self.jump_diagnostic(offset)
+    }
+
+    fn jump_diagnostic(&mut self, offset: usize) -> Task<Message> {
+        let text = self.document().session.buffer().as_text();
+        let chars: Vec<char> = text.chars().collect();
+        let offset = offset.min(chars.len());
+        let mut start = offset;
+        while start > 0 && chars[start - 1] != '\n' {
+            start -= 1;
+        }
+        let mut end = offset;
+        while end < chars.len() && chars[end] != '\n' {
+            end += 1;
+        }
+        self.document_mut().session.move_to(offset, false);
+        self.sync_editor();
+        self.editor.flash_range(Some((start, end.max(start + 1))));
+        let caret = self.document().session.selection().caret_offset();
+        self.document_mut().preview.follow_caret(caret);
+        self.sync_preview();
+        self.diagnostics_focused = false;
+        Task::batch([
+            self.ensure_caret_visible(),
+            self.ensure_preview_highlight_visible(),
+            Task::perform(
+                async {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                },
+                |()| Message::ClearFlash,
+            ),
+        ])
+    }
+
+    fn diagnostic_listing(&self) -> Vec<DiagRow> {
+        let text = self.document().session.buffer().as_text();
+        let file = self
+            .document()
+            .path
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled.typ");
+        typheme_editor::list_diagnostics(text.as_str(), self.document().session.diagnostics())
+            .into_iter()
+            .map(|row| DiagRow {
+                error: row.severity == typheme_editor::DiagnosticSeverity::Error,
+                message: row.message,
+                location: format!("{file}:{}", row.line),
+                offset: row.offset,
+            })
+            .collect()
+    }
+
+    fn record_recent(&mut self, path: PathBuf) {
+        self.recent.retain(|existing| existing != &path);
+        shell::note_recent(&path);
+        self.recent.insert(0, path);
+        self.recent.truncate(8);
+    }
+
+    fn run_menu_action(&mut self, action: ChromeAction) -> Task<Message> {
+        match action {
+            ChromeAction::New => {
+                self.add_document(Document::untitled());
+                self.schedule_compile(Duration::ZERO)
+            }
+            ChromeAction::Open => self.open_document(),
+            ChromeAction::OpenRecent(index) => {
+                let Some(path) = self.recent.get(index).cloned() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || Document::open(path))
+                            .await
+                            .map_err(|error| format!("open worker failed: {error}"))?
+                            .map(Some)
+                            .map_err(|error| format!("could not open document: {error}"))
+                    },
+                    |result| Message::DocumentOpened(Box::new(result)),
+                )
+            }
+            ChromeAction::Save => self.save_document(false),
+            ChromeAction::SaveAs => self.save_document(true),
+            ChromeAction::ExportPdf => self.export_pdf(),
+            ChromeAction::Exit => self.window_target(WindowAction::Close),
+            ChromeAction::Undo => self.update(Message::Ui(UiMessage::Editor(EditorMessage::Undo))),
+            ChromeAction::Redo => self.update(Message::Ui(UiMessage::Editor(EditorMessage::Redo))),
+            ChromeAction::Cut => self.update(Message::Ui(UiMessage::Editor(EditorMessage::Cut))),
+            ChromeAction::Copy => self.update(Message::Ui(UiMessage::Editor(EditorMessage::Copy))),
+            ChromeAction::Paste => {
+                self.update(Message::Ui(UiMessage::Editor(EditorMessage::Paste)))
+            }
+            ChromeAction::Find | ChromeAction::Replace => {
+                self.document_mut().find.open = true;
+                Task::none()
+            }
+            ChromeAction::SelectAll => {
+                self.update(Message::Ui(UiMessage::Editor(EditorMessage::SelectAll)))
+            }
+            ChromeAction::TogglePreview => {
+                self.preview_visible = !self.preview_visible;
+                Task::none()
+            }
+            ChromeAction::ToggleOutline => {
+                self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleOutline)))
+            }
+            ChromeAction::ToggleLabels => {
+                self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleLabels)))
+            }
+            ChromeAction::ToggleDiagnostics => self.toggle_diagnostics(),
+            ChromeAction::ZoomIn => {
+                self.preview_canvas.zoom_in();
+                self.ensure_preview_page_visible()
+            }
+            ChromeAction::ZoomOut => {
+                self.preview_canvas.zoom_out();
+                self.ensure_preview_page_visible()
+            }
+            ChromeAction::ZoomFit => {
+                self.preview_canvas.reset_zoom();
+                self.ensure_preview_page_visible()
+            }
+            ChromeAction::ZoomActual => {
+                self.preview_canvas.zoom_actual_size();
+                self.ensure_preview_page_visible()
+            }
+            ChromeAction::ToggleFocus => {
+                self.toggle_focus();
+                Task::none()
+            }
+            ChromeAction::InsertSymbol => {
+                self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleSymbols)))
+            }
+            ChromeAction::TypstDocs => {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", "https://typst.app/docs"])
+                    .spawn();
+                Task::none()
+            }
+            ChromeAction::About => {
+                self.about = true;
+                Task::none()
+            }
         }
     }
 
@@ -1112,12 +1517,15 @@ impl App {
                 typheme_editor::TextDirection::Auto => "auto",
             };
             format!(
-                "{lang} · {direction} · {} errors · Typst {} · {}",
-                self.document().session.diagnostics().len(),
-                self.typst_version,
-                self.lsp_pair
+                "{lang} · {direction} · Typst {} · {}",
+                self.typst_version, self.lsp_pair
             )
         };
+        let rows = self.diagnostic_listing();
+        let error_count = rows.iter().filter(|row| row.error).count();
+        let warning_count = rows.len() - error_count;
+        self.editor
+            .set_keyboard_enabled(!self.diagnostics_focused && !self.command_palette);
         chrome_view(
             Chrome {
                 palette: Palette::for_mode(self.mode),
@@ -1147,6 +1555,25 @@ impl App {
                 symbol_picker: self.symbol_picker,
                 symbol_query: self.symbol_query.clone(),
                 focus_mode: self.focus_mode,
+                document_title: self.document().title(),
+                menu: self.menu,
+                recent: self
+                    .recent
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                command_palette: self.command_palette,
+                command_query: self.command_query.clone(),
+                diagnostics_open: self.diagnostics_open,
+                diagnostics_height: self.diagnostics_height,
+                diagnostic_rows: rows,
+                diagnostic_filter: self.diagnostic_filter.clone(),
+                diagnostic_selected: self.diagnostic_selected,
+                error_count,
+                warning_count,
+                about: self.about,
+                split: self.split,
+                drawer_width: self.drawer_width,
             },
             self.editor.view(),
             self.preview_canvas.view(),
@@ -1155,17 +1582,25 @@ impl App {
         .map(Message::Ui)
     }
 
+    fn title(&self) -> String {
+        format!("Typheme — {}", self.document().title())
+    }
+
     fn theme(&self) -> Theme {
         iced_theme(self.mode)
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::event::listen_with(|event, _status, _window| match event {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                Some(Message::Shortcut(key, modifiers))
-            }
-            _ => None,
-        })
+        Subscription::batch([
+            iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some(Message::Shortcut(key, modifiers))
+                }
+                iced::Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+                _ => None,
+            }),
+            iced::time::every(Duration::from_millis(250)).map(|_| Message::PollExternalOpen),
+        ])
     }
 }
 
@@ -1271,6 +1706,21 @@ mod tests {
                 .starts_with(b"%PDF-")
         );
         let _ = std::fs::remove_file(dest);
+    }
+
+    #[test]
+    fn directory_paths_are_not_openable_documents() {
+        let cwd = std::env::current_dir().expect("cwd");
+        assert!(!is_openable_document(&cwd));
+        assert!(!is_openable_document(std::path::Path::new(".")));
+        assert!(!is_openable_document(std::path::Path::new("readme.md")));
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/bilingual-article.typ");
+        assert!(
+            is_openable_document(&sample),
+            "expected sample typ file to be openable: {}",
+            sample.display()
+        );
     }
 
     #[test]

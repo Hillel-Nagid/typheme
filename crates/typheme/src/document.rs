@@ -57,6 +57,12 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a Typst file: {}", path.display()),
+            ));
+        }
         let bytes = std::fs::read(path)?;
         let text = String::from_utf8(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -271,6 +277,15 @@ fn draft_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("typheme-open-dir-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let err = Document::open(&dir).expect_err("directory must not open");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn utf8_document_round_trips_atomically() {

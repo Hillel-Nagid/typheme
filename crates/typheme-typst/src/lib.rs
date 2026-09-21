@@ -253,6 +253,30 @@ mod tests {
     }
 
     #[test]
+    fn multipage_preview_is_not_truncated_at_six() {
+        let mut backend = InProcessBackend::default();
+        let mut source = String::from("#set page(height: 80pt, width: 160pt)\n");
+        for page in 1..=8 {
+            source.push_str(&format!("= Page {page}\n"));
+            if page < 8 {
+                source.push_str("#pagebreak()\n");
+            }
+        }
+        let event = backend
+            .compile_preview(CompileReq {
+                source,
+                generation: 9,
+                assets: Vec::new(),
+            })
+            .expect("compile");
+        assert!(
+            event.pages.len() >= 8,
+            "preview truncated at {}: expected at least 8 pages",
+            event.pages.len()
+        );
+    }
+
+    #[test]
     fn invalid_source_returns_render_error() {
         let mut backend = InProcessBackend::default();
         let error = backend
