@@ -76,6 +76,7 @@ pub enum ProblemKind {
 
 /// Shared inputs for viewport layout. Grouped so paint and hit-testing stay
 /// under the argument limit while still carrying the text generation.
+#[derive(Clone, Copy)]
 pub struct FrameInput<'a> {
     pub text: &'a str,
     pub epoch: u64,
@@ -95,7 +96,7 @@ pub struct RasterPixmap {
 impl LayoutEngine {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
-        let metrics = Metrics::relative(15.0, 1.45);
+        let metrics = snapped_metrics(15.0, 1.45);
         let buffer = Buffer::new(&mut font_system, metrics);
         Self {
             font_system,
@@ -133,7 +134,7 @@ impl LayoutEngine {
     }
 
     pub fn shape(&mut self, text: &str, width: f32, font_size: f32) -> ShapedDoc {
-        let metrics = Metrics::relative(font_size.max(1.0), self.line_height_ratio);
+        let metrics = snapped_metrics(font_size, self.line_height_ratio);
         let parts: Vec<&str> = text.split('\n').collect();
         let mut lines = Vec::new();
         let mut carry = Carry::None;
@@ -290,7 +291,7 @@ impl LayoutEngine {
         color: Option<[u8; 4]>,
     ) -> Vec<LineRow> {
         self.layout_text(text, width, font_size, color);
-        let metrics_h = Metrics::relative(font_size.max(1.0), self.line_height_ratio).line_height;
+        let metrics_h = snapped_metrics(font_size, self.line_height_ratio).line_height;
         let mut rows = Vec::new();
         for run in self.buffer.layout_runs() {
             let prefix = filtered_prefix(run.text);
@@ -311,10 +312,12 @@ impl LayoutEngine {
                 } else {
                     String::new()
                 };
+                let x = glyph.x.round();
+                let right = (glyph.x + glyph.w).round().max(x + 1.0);
                 glyphs.push(ShapedGlyph {
-                    x: glyph.x,
+                    x,
                     y: 0.0,
-                    w: glyph.w,
+                    w: right - x,
                     level: glyph.level.number(),
                     start_char: line_start_char + start_local,
                     end_char: line_start_char + end_local,
@@ -322,7 +325,7 @@ impl LayoutEngine {
                 });
             }
             rows.push(LineRow {
-                height: run.line_height,
+                height: run.line_height.round().max(1.0),
                 rtl: run.rtl,
                 glyphs,
             });
@@ -361,7 +364,7 @@ impl LayoutEngine {
     }
 
     fn layout_text(&mut self, text: &str, width: f32, font_size: f32, color: Option<[u8; 4]>) {
-        let metrics = Metrics::relative(font_size.max(1.0), self.line_height_ratio);
+        let metrics = snapped_metrics(font_size, self.line_height_ratio);
         self.buffer.set_metrics(metrics);
         self.buffer.set_size(Some(width.max(1.0)), None);
         let family = self.family();
@@ -388,6 +391,15 @@ pub(crate) struct LineRow {
     pub height: f32,
     pub rtl: bool,
     pub glyphs: Vec<ShapedGlyph>,
+}
+
+pub(crate) fn snapped_metrics(font_size: f32, line_height_ratio: f32) -> Metrics {
+    let font_size = font_size.max(1.0).round().max(1.0);
+    let line_height = (font_size * line_height_ratio)
+        .round()
+        .max((font_size * 1.2).round())
+        .max(font_size);
+    Metrics::new(font_size, line_height)
 }
 
 fn filtered_prefix(text: &str) -> Vec<u32> {
@@ -1241,5 +1253,77 @@ mod tests {
             .filter_map(|(_, attrs)| attrs.color_opt)
             .collect();
         assert!(colors.len() >= 4, "syntax palette collapsed: {spans:?}");
+    }
+
+    #[test]
+    fn selection_highlight_stays_on_glyphs_after_font_change() {
+        let text = "Hello font change";
+        let mut engine = LayoutEngine::new();
+        engine.set_font_family("Segoe UI");
+        let segoe = engine.selection_rects(
+            FrameInput {
+                text,
+                epoch: 1,
+                width: 480.8,
+                font_size: 15.0,
+            },
+            Selection::new(0, 5),
+            0.0,
+            120.0,
+        );
+        engine.set_font_family("Cascadia Mono");
+        let mono = engine.selection_rects(
+            FrameInput {
+                text,
+                epoch: 1,
+                width: 480.0,
+                font_size: 15.0,
+            },
+            Selection::new(0, 5),
+            0.0,
+            120.0,
+        );
+        assert!(!segoe.is_empty() && !mono.is_empty());
+        for rect in segoe.iter().chain(&mono) {
+            assert_eq!(rect.x.fract(), 0.0, "highlight x {rect:?}");
+            assert_eq!(rect.width.fract(), 0.0, "highlight width {rect:?}");
+            assert!(rect.width >= 1.0);
+        }
+    }
+
+    #[test]
+    fn summary_interaction_layout_stays_under_50ms() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let path = r"C:\Users\hnweb\Documents\university\linear2\summary.typ";
+        let text = std::fs::read_to_string(path).unwrap_or_else(|_| {
+            (0..2200)
+                .map(|index| format!("line {index} שלום English words"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let mut engine = LayoutEngine::new();
+        let warm = FrameInput {
+            text: "warm",
+            epoch: 1,
+            width: 720.0,
+            font_size: 15.0,
+        };
+        let _ = engine.caret_rect(warm, Caret::default());
+        let frame = FrameInput {
+            text: &text,
+            epoch: 2,
+            width: 720.0,
+            font_size: 15.0,
+        };
+        let started = std::time::Instant::now();
+        let _ = engine.caret_rect(frame, Caret::new(400, crate::selection::Affinity::After));
+        let _ = engine.rasterize_window(frame, 0.0, 800.0, [28, 25, 23, 255]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "nav+paint took {elapsed:?}"
+        );
     }
 }

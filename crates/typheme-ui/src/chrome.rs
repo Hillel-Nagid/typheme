@@ -274,20 +274,6 @@ pub fn view<'a>(
         .height(Fill)
         .style(move |_| fill(p.desk));
 
-    let shell: Element<'_, AppMessage> = if chrome.preferences_open {
-        stack![
-            shell,
-            mouse_area(space::horizontal().width(Fill).height(Fill))
-                .on_press(AppMessage::Chrome(Message::PreferencesCancel)),
-            preferences_dialog(&chrome),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
-    } else {
-        shell.into()
-    };
-
     if let Some(menu) = chrome.menu {
         stack![
             shell,
@@ -299,7 +285,7 @@ pub fn view<'a>(
         .height(Fill)
         .into()
     } else {
-        shell
+        shell.into()
     }
 }
 
@@ -1067,7 +1053,7 @@ fn diagnostics_drawer(chrome: &Chrome) -> Element<'static, AppMessage> {
         .into()
 }
 
-fn preferences_dialog(chrome: &Chrome) -> Element<'static, AppMessage> {
+pub fn preferences_window(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
     const SECTIONS: [&str; 5] = ["Editor", "Preview", "Appearance", "Typst", "Files"];
     const FONTS: [&str; 4] = ["Segoe UI", "Cascadia Mono", "Consolas", "System Mono"];
@@ -1251,9 +1237,9 @@ fn preferences_dialog(chrome: &Chrome) -> Element<'static, AppMessage> {
         .spacing(12)
         .padding(16),
     )
-    .width(900)
-    .height(560)
-    .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE));
+    .width(Fill)
+    .height(Fill)
+    .style(move |_| paper(p.paper_editor, p.hairline, 0.0));
 
     container(dialog)
         .width(Fill)

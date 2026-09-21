@@ -65,18 +65,31 @@ fn main() -> iced::Result {
         )
         .init();
 
-    iced::application(App::new, App::update, App::view)
+    iced::daemon(boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
-        .window(window::Settings {
-            size: Size::new(1280.0, 800.0),
-            min_size: Some(Size::new(PANE_MIN * 2.0, 480.0)),
-            position: window::Position::Centered,
-            icon: window_icon(),
-            ..window::Settings::default()
-        })
         .run()
+}
+
+fn boot() -> (App, Task<Message>) {
+    let (mut app, task) = App::new();
+    let (id, open) = window::open(main_window_settings());
+    app.main_window = Some(id);
+    (
+        app,
+        Task::batch([task, open.map(Message::MainWindowOpened)]),
+    )
+}
+
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(1280.0, 800.0),
+        min_size: Some(Size::new(PANE_MIN * 2.0, 480.0)),
+        position: window::Position::Centered,
+        icon: window_icon(),
+        ..window::Settings::default()
+    }
 }
 
 fn window_icon() -> Option<window::Icon> {
@@ -133,6 +146,8 @@ struct App {
     drawer_drag: bool,
     preferences: Preferences,
     preferences_dialog: PreferencesDialog,
+    main_window: Option<window::Id>,
+    preferences_window: Option<window::Id>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +172,9 @@ enum Message {
     ClearFlash,
     PollExternalOpen,
     Resized(Size),
+    MainWindowOpened(window::Id),
+    PreferencesWindowOpened(window::Id),
+    WindowClosed(window::Id),
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +298,8 @@ impl App {
             drawer_drag: false,
             preferences: Preferences::default(),
             preferences_dialog: PreferencesDialog::default(),
+            main_window: None,
+            preferences_window: None,
         };
         app.apply_preferences();
         if let Some(path) = app.document().path.clone() {
@@ -430,14 +450,17 @@ impl App {
                     }
                     Key::Character("=" | "+") if command && !alt => {
                         self.preview_canvas.zoom_in();
+                        self.preview_canvas.invalidate_layout();
                         self.ensure_preview_page_visible()
                     }
                     Key::Character("-") if command && !alt => {
                         self.preview_canvas.zoom_out();
+                        self.preview_canvas.invalidate_layout();
                         self.ensure_preview_page_visible()
                     }
                     Key::Character("0") if command && !alt => {
                         self.preview_canvas.reset_zoom();
+                        self.preview_canvas.invalidate_layout();
                         self.ensure_preview_page_visible()
                     }
                     _ => Task::none(),
@@ -699,12 +722,12 @@ impl App {
                     !self.preferences_dialog.draft.autosave;
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesCancel)) => {
-                self.preferences_dialog.open = false;
+                return self.close_preferences();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesApply)) => {
                 self.preferences = self.preferences_dialog.draft.clone();
-                self.preferences_dialog.open = false;
                 self.apply_preferences();
+                return self.close_preferences();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticsDragStart)) => {
                 self.diagnostics_drag = Some((None, self.diagnostics_height));
@@ -969,6 +992,20 @@ impl App {
             Message::Resized(size) => {
                 self.window_width = size.width.max(1.0);
             }
+            Message::MainWindowOpened(id) => {
+                self.main_window = Some(id);
+            }
+            Message::PreferencesWindowOpened(id) => {
+                self.preferences_window = Some(id);
+            }
+            Message::WindowClosed(id) => {
+                if self.preferences_window == Some(id) {
+                    self.preferences_window = None;
+                    self.preferences_dialog.open = false;
+                    return Task::none();
+                }
+                return iced::exit();
+            }
             Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragStart)) => {
                 self.split_drag = true;
             }
@@ -1042,6 +1079,9 @@ impl App {
                 self.document_mut().session.redo();
             }
             EditorMessage::SelectAll => self.document_mut().session.select_all(),
+            EditorMessage::SelectNextOccurrence => {
+                self.document_mut().session.select_next_occurrence();
+            }
             EditorMessage::Copy => {
                 let selected = self.document().session.selected_text();
                 if !selected.is_empty() {
@@ -1099,6 +1139,7 @@ impl App {
         let version = self.document().session.version();
         let source = (self.active_document, version);
         let selection = self.document().session.selection();
+        let occurrence_ranges = self.document().session.occurrence_ranges();
         let diagnostics = self.document().session.diagnostics().to_vec();
         let spelling = self
             .document()
@@ -1116,6 +1157,7 @@ impl App {
             self.editor
                 .set_overlays(selection, &diagnostics, &spelling, &find_matches);
         }
+        self.editor.set_occurrence_ranges(&occurrence_ranges);
     }
 
     fn ensure_caret_visible(&self) -> Task<Message> {
@@ -1530,7 +1572,27 @@ impl App {
         self.menu = None;
         self.command_palette = false;
         self.preferences_dialog.open_with(&self.preferences);
-        Task::none()
+        if let Some(id) = self.preferences_window {
+            return window::gain_focus(id);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(880.0, 640.0),
+            min_size: Some(Size::new(720.0, 480.0)),
+            position: window::Position::Centered,
+            decorations: true,
+            icon: window_icon(),
+            ..window::Settings::default()
+        });
+        self.preferences_window = Some(id);
+        open.map(Message::PreferencesWindowOpened)
+    }
+
+    fn close_preferences(&mut self) -> Task<Message> {
+        self.preferences_dialog.open = false;
+        let Some(id) = self.preferences_window.take() else {
+            return Task::none();
+        };
+        window::close(id)
     }
 
     fn find_step(&mut self, forward: bool) -> Task<Message> {
@@ -1706,7 +1768,14 @@ impl App {
         window::oldest().map(move |id| Message::WindowTarget(action, id))
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if self.preferences_window == Some(window) {
+            return typheme_ui::preferences_window(&self.preferences_chrome()).map(Message::Ui);
+        }
+        self.editor_view()
+    }
+
+    fn editor_view(&self) -> Element<'_, Message> {
         let find_state = &self.document().find;
         let find = find_state.open.then(|| {
             find_bar(
@@ -1824,12 +1893,76 @@ impl App {
         .map(Message::Ui)
     }
 
-    fn title(&self) -> String {
-        format!("Typheme — {}", self.document().title())
+    fn preferences_chrome(&self) -> Chrome {
+        use typheme_preview::FollowMode;
+        Chrome {
+            palette: Palette::for_mode(self.mode),
+            tabs: Vec::new(),
+            active_tab: 0,
+            preview_visible: false,
+            follow: FollowMode::Live,
+            page: 1,
+            page_count: 1,
+            zoom_percent: 100,
+            status: String::new(),
+            drawer: None,
+            headings: Vec::new(),
+            labels: Vec::new(),
+            symbol_picker: false,
+            symbol_query: String::new(),
+            focus_mode: false,
+            document_title: "Preferences".into(),
+            menu: None,
+            recent: Vec::new(),
+            command_palette: false,
+            command_query: String::new(),
+            diagnostics_open: false,
+            diagnostics_height: 220.0,
+            diagnostic_rows: Vec::new(),
+            diagnostic_filter: String::new(),
+            diagnostic_selected: 0,
+            error_count: 0,
+            warning_count: 0,
+            about: false,
+            split: 0.55,
+            drawer_width: 220.0,
+            preferences_open: true,
+            preferences_section: PrefsSection::ALL
+                .iter()
+                .position(|section| *section == self.preferences_dialog.section)
+                .unwrap_or(0),
+            preferences_font: EditorFont::ALL
+                .iter()
+                .position(|font| *font == self.preferences_dialog.draft.editor_font)
+                .unwrap_or(0),
+            preferences_font_size: self.preferences_dialog.font_size_text.clone(),
+            preferences_spellcheck: self.preferences_dialog.draft.spellcheck,
+            preferences_word_wrap: self.preferences_dialog.draft.word_wrap,
+            preferences_theme: match self.preferences_dialog.draft.theme {
+                ThemePreference::System => 0,
+                ThemePreference::Light => 1,
+                ThemePreference::Dark => 2,
+            },
+            preferences_typst_path: self
+                .preferences_dialog
+                .draft
+                .typst_path_override
+                .clone(),
+            preferences_autosave: self.preferences_dialog.draft.autosave,
+            find_case_sensitive: false,
+        }
     }
 
-    fn theme(&self) -> Theme {
-        iced_theme(self.mode)
+    fn title(&self, window: window::Id) -> String {
+        if self.preferences_window == Some(window) {
+            "Preferences — Typheme".into()
+        } else {
+            format!("Typheme — {}", self.document().title())
+        }
+    }
+
+    fn theme(&self, _window: window::Id) -> Option<Theme> {
+        Some(iced_theme(self.mode))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1841,6 +1974,7 @@ impl App {
                 iced::Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
                 _ => None,
             }),
+            window::close_requests().map(Message::WindowClosed),
             iced::time::every(Duration::from_millis(250)).map(|_| Message::PollExternalOpen),
         ])
     }

@@ -80,11 +80,9 @@ impl SidecarBackend {
             .args([
                 "watch",
                 "main.typ",
-                "page-{0p}.png",
+                "page-{0p}.svg",
                 "--format",
-                "png",
-                "--ppi",
-                "108",
+                "svg",
                 "--diagnostic-format",
                 "short",
             ])
@@ -102,14 +100,14 @@ impl SidecarBackend {
     fn clear_pages(&self) -> Result<(), TypstError> {
         for entry in fs::read_dir(&self.root)? {
             let path = entry?.path();
-            if is_page_png(&path) {
+            if is_page_svg(&path) || is_page_png(&path) {
                 fs::remove_file(path)?;
             }
         }
         Ok(())
     }
 
-    /// Wait until Typst finishes writing every page. Returning on the first PNG
+    /// Wait until Typst finishes writing every page. Returning on the first page
     /// truncates long documents (e.g. summary.typ) to a partial page list.
     fn wait_for_pages(&mut self) -> Result<Vec<PagePixmap>, TypstError> {
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -139,7 +137,7 @@ impl SidecarBackend {
             }
             if Instant::now() >= deadline {
                 return Err(TypstError::Process(format!(
-                    "Typst watch timed out waiting for page pixmaps (saw {last_count} pages)"
+                    "Typst watch timed out waiting for page vectors (saw {last_count} pages)"
                 )));
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -147,26 +145,8 @@ impl SidecarBackend {
     }
 
     fn compile_pages_once(&self) -> Result<Vec<PagePixmap>, TypstError> {
+        // SVG is the preview source of truth (zoom-stable, viewport-sized raster).
         let output = Command::new(&self.toolchain.executable)
-            .current_dir(&self.root)
-            .args([
-                "compile",
-                "main.typ",
-                "page-{0p}.png",
-                "--format",
-                "png",
-                "--ppi",
-                "144",
-                "--diagnostic-format",
-                "short",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| {
-                TypstError::Process(format!("could not start Typst compile: {error}"))
-            })?;
-        let _ = Command::new(&self.toolchain.executable)
             .current_dir(&self.root)
             .args([
                 "compile",
@@ -178,15 +158,44 @@ impl SidecarBackend {
                 "short",
             ])
             .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                TypstError::Process(format!("could not start Typst SVG compile: {error}"))
+            })?;
+        // Low-PPI PNG remains an optional decode fallback for tools without resvg.
+        let _ = Command::new(&self.toolchain.executable)
+            .current_dir(&self.root)
+            .args([
+                "compile",
+                "main.typ",
+                "page-{0p}.png",
+                "--format",
+                "png",
+                "--ppi",
+                "72",
+                "--diagnostic-format",
+                "short",
+            ])
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         let pages = read_pages(&self.root)?;
         if pages.is_empty() {
             return Err(TypstError::Process(if output.status.success() {
-                "Typst compile produced no page pixmaps".into()
+                "Typst compile produced no page vectors".into()
             } else {
                 String::from_utf8_lossy(&output.stderr).into_owned()
             }));
+        }
+        if pages.iter().any(|page| {
+            page.svg
+                .as_ref()
+                .is_none_or(|svg| svg.is_empty())
+        }) {
+            return Err(TypstError::Process(
+                "Typst compile produced pages without SVG payloads".into(),
+            ));
         }
         Ok(pages)
     }
@@ -254,32 +263,65 @@ impl Drop for SidecarBackend {
 }
 
 fn read_pages(root: &Path) -> Result<Vec<PagePixmap>, TypstError> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(root)?
+    let mut svg_paths: Vec<PathBuf> = fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| is_page_svg(path))
+        .collect();
+    svg_paths.sort();
+    if !svg_paths.is_empty() {
+        return svg_paths
+            .into_iter()
+            .map(|path| {
+                let svg = fs::read(&path)?;
+                let (width, height) = svg_dimensions(&svg)
+                    .or_else(|| {
+                        fs::read(path.with_extension("png"))
+                            .ok()
+                            .and_then(|png| png_dimensions(&png))
+                    })
+                    .ok_or_else(|| {
+                        TypstError::Process("Typst produced an SVG page without dimensions".into())
+                    })?;
+                let png = fs::read(path.with_extension("png"))
+                    .map(Arc::from)
+                    .unwrap_or_else(|_| Arc::from([]));
+                Ok(PagePixmap {
+                    width,
+                    height,
+                    png,
+                    svg: Some(Arc::from(svg)),
+                })
+            })
+            .collect();
+    }
+
+    let mut png_paths: Vec<PathBuf> = fs::read_dir(root)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| is_page_png(path))
         .collect();
-    paths.sort();
-    paths
+    png_paths.sort();
+    png_paths
         .into_iter()
         .map(|path| {
             let png = fs::read(&path)?;
             let (width, height) = png_dimensions(&png)
                 .ok_or_else(|| TypstError::Process("Typst produced an invalid PNG page".into()))?;
-            let svg = path
-                .with_extension("svg")
-                .exists()
-                .then(|| fs::read(path.with_extension("svg")).ok())
-                .flatten()
-                .map(Arc::from);
             Ok(PagePixmap {
                 width,
                 height,
                 png: Arc::from(png),
-                svg,
+                svg: None,
             })
         })
         .collect()
+}
+
+fn is_page_svg(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("page-") && name.ends_with(".svg"))
 }
 
 fn is_page_png(path: &Path) -> bool {
@@ -295,6 +337,14 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             u32::from_be_bytes(bytes[20..24].try_into().expect("four height bytes")),
         )
     })
+}
+
+fn svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let width = size.width().round().max(1.0) as u32;
+    let height = size.height().round().max(1.0) as u32;
+    Some((width, height))
 }
 
 fn unique_suffix() -> u128 {
@@ -336,6 +386,15 @@ mod tests {
             .expect("sidecar preview");
         assert_eq!(preview.generation, 9);
         assert!(!preview.pages.is_empty());
+        let page = &preview.pages[0];
+        let svg = page.svg.as_ref().expect("svg payload");
+        assert!(!svg.is_empty(), "svg bytes must be present");
+        assert!(
+            std::str::from_utf8(svg)
+                .unwrap_or_default()
+                .contains("<svg"),
+            "svg payload should look like SVG"
+        );
     }
 
     #[test]
@@ -366,6 +425,13 @@ mod tests {
             preview.pages.len() >= 8,
             "preview truncated at {}: expected at least 8 pages",
             preview.pages.len()
+        );
+        assert!(
+            preview
+                .pages
+                .iter()
+                .all(|page| page.svg.as_ref().is_some_and(|svg| !svg.is_empty())),
+            "every page should carry non-empty SVG"
         );
     }
 }

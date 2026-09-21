@@ -58,6 +58,7 @@ pub enum Message {
     Paste,
     Complete,
     OpenFind,
+    SelectNextOccurrence,
     Scrolled {
         offset_y: f32,
         viewport_h: f32,
@@ -79,6 +80,7 @@ pub struct State {
 pub struct EditorCanvas {
     text: String,
     selection: Selection,
+    occurrence_ranges: Vec<Range<usize>>,
     diagnostics: Vec<Diagnostic>,
     spelling_issues: Vec<Range<usize>>,
     find_matches: Vec<Range<usize>>,
@@ -100,6 +102,7 @@ impl EditorCanvas {
         Self {
             text: text.into(),
             selection: Selection::caret(0),
+            occurrence_ranges: Vec::new(),
             diagnostics: Vec::new(),
             spelling_issues: Vec::new(),
             find_matches: Vec::new(),
@@ -150,6 +153,14 @@ impl EditorCanvas {
         self.find_matches.extend_from_slice(find_matches);
     }
 
+    pub fn set_occurrence_ranges(&mut self, ranges: &[Range<usize>]) {
+        if self.occurrence_ranges.as_slice() != ranges {
+            self.occurrence_ranges.clear();
+            self.occurrence_ranges.extend_from_slice(ranges);
+            self.cache.clear();
+        }
+    }
+
     pub fn set_keyboard_enabled(&self, enabled: bool) {
         self.keyboard_enabled.set(enabled);
     }
@@ -185,12 +196,13 @@ impl EditorCanvas {
     }
 
     pub fn set_viewport(&mut self, offset_y: f32, viewport_h: f32) {
-        let offset_y = offset_y.max(0.0);
-        let changed = (self.scroll_offset_y.get() - offset_y).abs() > 1.0
+        // Integer scroll keeps the raster origin on device pixels.
+        let offset_y = offset_y.max(0.0).floor();
+        let changed = (self.scroll_offset_y.get() - offset_y).abs() > 0.5
             || (self.viewport_height.get() - viewport_h).abs() > 1.0;
         self.scroll_offset_y.set(offset_y);
         if viewport_h > 1.0 {
-            self.viewport_height.set(viewport_h);
+            self.viewport_height.set(viewport_h.floor().max(1.0));
         }
         if changed {
             self.cache.clear();
@@ -328,13 +340,13 @@ impl EditorCanvas {
                 (self.color.a * 255.0).round() as u8,
             ];
             let overscan = 64.0;
-            let window_y = (self.scroll_offset_y.get() - overscan).max(0.0);
-            let window_height = self.viewport_height.get() + overscan * 2.0;
+            let window_y = (self.scroll_offset_y.get() - overscan).max(0.0).floor();
+            let window_height = (self.viewport_height.get() + overscan * 2.0).ceil();
             let pixmap = self.engine.borrow_mut().rasterize_window(
                 FrameInput {
                     text: &self.text,
                     epoch: self.text_epoch.get(),
-                    width: bounds.width,
+                    width: bounds.width.floor().max(1.0),
                     font_size: self.font_size,
                 },
                 window_y,
@@ -357,30 +369,39 @@ impl EditorCanvas {
 
     fn paint_selection(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
         let (y0, y1) = self.visible_y();
-        let rects = self.engine.borrow_mut().selection_rects(
-            FrameInput {
-                text: &self.text,
-                epoch: self.text_epoch.get(),
-                width: bounds.width.max(1.0),
-                font_size: self.font_size,
-            },
-            self.selection,
-            y0,
-            y1,
-        );
+        let mut ranges = self.occurrence_ranges.clone();
+        if self.selection.has_range() {
+            let primary = self.selection.range();
+            if !ranges.contains(&primary) {
+                ranges.push(primary);
+            }
+        }
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for rect in rects {
-            frame.fill_rectangle(
-                Point::new(rect.x, rect.y),
-                Size::new(rect.width, rect.height),
-                Color::from_rgba(0.05, 0.55, 0.57, 0.24),
+        for range in ranges {
+            let rects = self.engine.borrow_mut().selection_rects(
+                FrameInput {
+                    text: &self.text,
+                    epoch: self.text_epoch.get(),
+                    width: self.layout_width(bounds.width),
+                    font_size: self.font_size,
+                },
+                Selection::new(range.start, range.end),
+                y0,
+                y1,
             );
+            for rect in rects {
+                frame.fill_rectangle(
+                    Point::new(rect.x.floor(), rect.y.floor()),
+                    Size::new(rect.width.ceil().max(1.0), rect.height.ceil().max(1.0)),
+                    Color::from_rgba(0.05, 0.55, 0.57, 0.24),
+                );
+            }
         }
         frame.into_geometry()
     }
 
     fn paint_find_matches(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rects = self.overlay_rects(bounds.width, &self.find_matches);
+        let rects = self.overlay_rects(self.layout_width(bounds.width), &self.find_matches);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -393,7 +414,7 @@ impl EditorCanvas {
     }
 
     fn paint_flash(&self, renderer: &Renderer, bounds: Rectangle, range: Range<usize>) -> Geometry {
-        let rects = self.overlay_rects(bounds.width, &[range]);
+        let rects = self.overlay_rects(self.layout_width(bounds.width), &[range]);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -410,15 +431,15 @@ impl EditorCanvas {
             FrameInput {
                 text: &self.text,
                 epoch: self.text_epoch.get(),
-                width: bounds.width.max(1.0),
+                width: self.layout_width(bounds.width),
                 font_size: self.font_size,
             },
             self.selection.head_caret(),
         );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = Path::rectangle(
-            Point::new(rect.x, rect.y),
-            Size::new(rect.width, rect.height),
+            Point::new(rect.x.round(), rect.y.round()),
+            Size::new(rect.width.ceil().max(1.0), rect.height.ceil().max(1.0)),
         );
         frame.fill(&path, self.color);
         frame.into_geometry()
@@ -430,7 +451,7 @@ impl EditorCanvas {
             .iter()
             .map(|diagnostic| diagnostic.range.clone())
             .collect();
-        let rects = self.overlay_rects(bounds.width, &ranges);
+        let rects = self.overlay_rects(self.layout_width(bounds.width), &ranges);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             let y = rect.y + rect.height - 1.0;
@@ -454,7 +475,7 @@ impl EditorCanvas {
     }
 
     fn paint_spelling(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rects = self.overlay_rects(bounds.width, &self.spelling_issues);
+        let rects = self.overlay_rects(self.layout_width(bounds.width), &self.spelling_issues);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             let y = rect.y + rect.height - 1.0;
@@ -475,6 +496,10 @@ impl EditorCanvas {
             }
         }
         frame.into_geometry()
+    }
+
+    fn layout_width(&self, width: f32) -> f32 {
+        width.floor().max(1.0)
     }
 
     fn visible_y(&self) -> (f32, f32) {
@@ -573,7 +598,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 state.last_click_at = Some(now);
                 state.last_click_position = Some(point);
 
-                let caret = self.hit_test(point, bounds.width);
+                let caret = self.hit_test(point, self.layout_width(bounds.width));
                 match state.click_count {
                     2 => {
                         let range = word_range_at(&self.text, caret.offset);
@@ -605,7 +630,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     return None;
                 };
                 publish(Message::MoveTo {
-                    caret: self.hit_test(point, bounds.width),
+                    caret: self.hit_test(point, self.layout_width(bounds.width)),
                     extend: true,
                 })
             }
@@ -690,6 +715,14 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                         if command
                             && !extend
                             && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("d") =>
+                    {
+                        publish(Message::SelectNextOccurrence)
+                    }
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
                             && value.eq_ignore_ascii_case("c") =>
                     {
                         publish(Message::Copy)
@@ -757,15 +790,16 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        self.last_width.set(bounds.width);
+        self.last_width.set(bounds.width.floor().max(1.0));
         let mut layers = Vec::with_capacity(3);
+        // Shape the pixmap before overlays so selection uses the same line boxes.
+        layers.push(self.paint_document(renderer, bounds));
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
         }
-        if self.selection.has_range() {
+        if self.selection.has_range() || !self.occurrence_ranges.is_empty() {
             layers.push(self.paint_selection(renderer, bounds));
         }
-        layers.push(self.paint_document(renderer, bounds));
         if !self.diagnostics.is_empty() {
             layers.push(self.paint_diagnostics(renderer, bounds));
         }

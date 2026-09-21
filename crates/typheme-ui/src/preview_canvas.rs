@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use iced::advanced::image::{FilterMethod, Handle, Image};
 use iced::mouse;
@@ -26,10 +27,23 @@ pub enum Message {
     JumpToSource(usize),
 }
 
+struct PageSurface {
+    size: Size,
+    svg: Option<Arc<[u8]>>,
+    png: Arc<[u8]>,
+    raster: RefCell<Option<RasterSlot>>,
+}
+
+struct RasterSlot {
+    width: u32,
+    height: u32,
+    handle: Handle,
+}
+
 pub struct PreviewCanvas {
     generation: u64,
     page: u32,
-    pages: Vec<(Handle, Size)>,
+    pages: Vec<PageSurface>,
     source_regions: Vec<SourceRegion>,
     highlight: Option<SourceRegion>,
     zoom: f32,
@@ -64,11 +78,11 @@ impl PreviewCanvas {
             self.pages = state
                 .pages
                 .iter()
-                .map(|page| {
-                    (
-                        Handle::from_bytes(page.png.to_vec()),
-                        Size::new(page.width as f32, page.height as f32),
-                    )
+                .map(|page| PageSurface {
+                    size: Size::new(page.width as f32, page.height as f32),
+                    svg: page.svg.clone(),
+                    png: Arc::clone(&page.png),
+                    raster: RefCell::new(None),
                 })
                 .collect();
             self.source_regions = state.source_regions().to_vec();
@@ -92,6 +106,7 @@ impl PreviewCanvas {
         }
         let size_changed = (self.viewport_width.get() - viewport_w).abs() > 1.0
             || (self.viewport_height.get() - viewport_h).abs() > 1.0;
+        let scroll_changed = (self.scroll_offset_y.get() - offset_y).abs() > 0.5;
         self.scroll_offset_y.set(offset_y.max(0.0));
         if viewport_w > 1.0 {
             self.viewport_width.set(viewport_w);
@@ -99,7 +114,7 @@ impl PreviewCanvas {
         if viewport_h > 1.0 {
             self.viewport_height.set(viewport_h);
         }
-        if size_changed {
+        if size_changed || scroll_changed {
             self.cache.clear();
         }
     }
@@ -169,7 +184,7 @@ impl PreviewCanvas {
         let max_width = self
             .pages
             .iter()
-            .map(|(_, size)| size.width)
+            .map(|page| page.size.width)
             .fold(1.0, f32::max);
         ((vw - padding * 2.0).max(1.0) / max_width).max(0.01)
     }
@@ -197,11 +212,20 @@ impl PreviewCanvas {
 
     fn set_zoom(&mut self, zoom: f32) {
         let zoom = zoom.clamp(0.25, 4.0);
+        if (self.zoom - zoom).abs() < f32::EPSILON {
+            return;
+        }
         self.zoom = zoom;
+        for page in &self.pages {
+            *page.raster.borrow_mut() = None;
+        }
         self.cache.clear();
     }
 
     pub fn invalidate_layout(&mut self) {
+        for page in &self.pages {
+            *page.raster.borrow_mut() = None;
+        }
         self.cache.clear();
     }
 
@@ -216,8 +240,8 @@ impl PreviewCanvas {
             .iter()
             .enumerate()
             .min_by(|(a_i, a), (b_i, b)| {
-                let a_height = self.pages[*a_i].1.height * scale;
-                let b_height = self.pages[*b_i].1.height * scale;
+                let a_height = self.pages[*a_i].size.height * scale;
+                let b_height = self.pages[*b_i].size.height * scale;
                 (a.y + a_height / 2.0 - center)
                     .abs()
                     .partial_cmp(&(b.y + b_height / 2.0 - center).abs())
@@ -244,7 +268,7 @@ impl PreviewCanvas {
         let max_width = self
             .pages
             .iter()
-            .map(|(_, size)| size.width)
+            .map(|page| page.size.width)
             .fold(1.0, f32::max);
         let fit = ((vw - padding * 2.0).max(1.0) / max_width).max(0.01);
         let scale = fit * self.zoom;
@@ -253,9 +277,9 @@ impl PreviewCanvas {
         let origins = self
             .pages
             .iter()
-            .map(|(_, size)| {
-                let origin = Point::new((frame_w - size.width * scale) / 2.0, y);
-                y += size.height * scale + gap;
+            .map(|page| {
+                let origin = Point::new((frame_w - page.size.width * scale) / 2.0, y);
+                y += page.size.height * scale + gap;
                 origin
             })
             .collect();
@@ -294,6 +318,37 @@ impl PreviewCanvas {
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(_, offset)| offset)
+    }
+
+    fn page_handle(&self, page: &PageSurface, width: u32, height: u32) -> Option<Handle> {
+        if let Some(slot) = page.raster.borrow().as_ref()
+            && slot.width == width
+            && slot.height == height
+        {
+            return Some(slot.handle.clone());
+        }
+        let handle = if let Some(svg) = page.svg.as_ref() {
+            rasterize_svg(svg, width, height).map(|(w, h, rgba)| Handle::from_rgba(w, h, rgba))
+        } else if !page.png.is_empty() {
+            Some(Handle::from_bytes(page.png.to_vec()))
+        } else {
+            None
+        }?;
+        *page.raster.borrow_mut() = Some(RasterSlot {
+            width,
+            height,
+            handle: handle.clone(),
+        });
+        Some(handle)
+    }
+
+    /// True when the preview model is driven by SVG page payloads.
+    pub fn pages_use_svg(&self) -> bool {
+        !self.pages.is_empty() && self.pages.iter().all(|page| page.svg.is_some())
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
     }
 }
 
@@ -342,23 +397,40 @@ impl canvas::Program<AppMessage> for &PreviewCanvas {
 
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
             let (_, scale, origins) = self.layout_metrics();
-            let frozen_offset = if self.follow.is_frozen() {
-                self.scroll_offset_y.get()
-            } else {
-                0.0
-            };
-            for ((handle, page_size), origin) in self.pages.iter().zip(&origins) {
+            let frozen = self.follow.is_frozen();
+            let scroll = self.scroll_offset_y.get();
+            let view_top = scroll;
+            let view_bottom = view_top + self.viewport_height.get().max(1.0);
+            let frozen_offset = if frozen { scroll } else { 0.0 };
+
+            for (page, origin) in self.pages.iter().zip(&origins) {
                 let origin = Point::new(origin.x, origin.y - frozen_offset);
-                let size = Size::new(page_size.width * scale, page_size.height * scale);
-                // Skip pages outside the visible viewport; keep full page list intact.
-                let top = origin.y;
+                let size = Size::new(
+                    (page.size.width * scale).round().max(1.0),
+                    (page.size.height * scale).round().max(1.0),
+                );
+                let top = if frozen {
+                    origin.y + frozen_offset
+                } else {
+                    origin.y
+                };
                 let bottom = top + size.height;
-                if bottom < -size.height || top > bounds.height + size.height {
+                // Only rasterize / paint pages that intersect the viewport.
+                if bottom < view_top - size.height || top > view_bottom + size.height {
                     continue;
                 }
+                let Some(handle) = self.page_handle(page, size.width as u32, size.height as u32)
+                else {
+                    continue;
+                };
                 frame.draw_image(
-                    Rectangle::new(origin, size),
-                    Image::new(handle.clone()).filter_method(FilterMethod::Linear),
+                    Rectangle::new(
+                        Point::new(origin.x.round(), origin.y.round()),
+                        size,
+                    ),
+                    Image::new(handle)
+                        .filter_method(FilterMethod::Nearest)
+                        .snap(true),
                 );
             }
 
@@ -367,15 +439,31 @@ impl canvas::Program<AppMessage> for &PreviewCanvas {
             {
                 frame.fill_rectangle(
                     Point::new(
-                        origin.x + region.x * scale,
-                        origin.y + region.y * scale - frozen_offset,
+                        (origin.x + region.x * scale).round(),
+                        (origin.y + region.y * scale - frozen_offset).round(),
                     ),
-                    Size::new(region.width * scale, region.height * scale),
+                    Size::new(
+                        (region.width * scale).round().max(1.0),
+                        (region.height * scale).round().max(1.0),
+                    ),
                     Color::from_rgba(0.05, 0.55, 0.57, 0.16),
                 );
             }
         })]
     }
+}
+
+fn rasterize_svg(svg: &[u8], width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    let size = tree.size();
+    let sx = width as f32 / size.width().max(1.0);
+    let sy = height as f32 / size.height().max(1.0);
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some((width, height, pixmap.take()))
 }
 
 #[cfg(test)]
@@ -409,6 +497,27 @@ mod tests {
     }
 
     #[test]
+    fn zoom_invalidates_page_rasters() {
+        let mut preview = PreviewCanvas::new();
+        preview.pages = vec![PageSurface {
+            size: Size::new(100.0, 200.0),
+            svg: Some(Arc::from(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="200"></svg>"#
+                    .as_slice(),
+            )),
+            png: Arc::from([]),
+            raster: RefCell::new(Some(RasterSlot {
+                width: 50,
+                height: 100,
+                handle: Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
+            })),
+        }];
+        preview.zoom_in();
+        assert!(preview.pages[0].raster.borrow().is_none());
+        assert!((preview.zoom - 1.1).abs() < 0.001);
+    }
+
+    #[test]
     fn frozen_ignores_viewport_scroll_updates() {
         let mut preview = PreviewCanvas::new();
         preview.follow = FollowMode::Frozen;
@@ -421,8 +530,18 @@ mod tests {
     fn multipage_surface_tracks_active_page() {
         let mut preview = PreviewCanvas::new();
         preview.pages = vec![
-            (Handle::from_bytes(vec![1]), Size::new(100.0, 200.0)),
-            (Handle::from_bytes(vec![2]), Size::new(100.0, 200.0)),
+            PageSurface {
+                size: Size::new(100.0, 200.0),
+                svg: None,
+                png: Arc::from([1]),
+                raster: RefCell::new(None),
+            },
+            PageSurface {
+                size: Size::new(100.0, 200.0),
+                svg: None,
+                png: Arc::from([2]),
+                raster: RefCell::new(None),
+            },
         ];
         preview.viewport_width.set(132.0);
         preview.viewport_height.set(180.0);
@@ -430,5 +549,39 @@ mod tests {
         assert_eq!(scale, 1.0);
         assert!(origins[1].y > origins[0].y + 200.0);
         assert_eq!(preview.active_page_for_offset(origins[1].y), 2);
+    }
+
+    #[test]
+    fn svg_pages_drive_preview_model() {
+        let mut preview = PreviewCanvas::new();
+        let svg: Arc<[u8]> = Arc::from(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="60"><rect width="40" height="60" fill="black"/></svg>"#
+                .as_slice(),
+        );
+        preview.pages = vec![
+            PageSurface {
+                size: Size::new(40.0, 60.0),
+                svg: Some(Arc::clone(&svg)),
+                png: Arc::from([]),
+                raster: RefCell::new(None),
+            },
+            PageSurface {
+                size: Size::new(40.0, 60.0),
+                svg: Some(svg),
+                png: Arc::from([]),
+                raster: RefCell::new(None),
+            },
+        ];
+        assert_eq!(preview.page_count(), 2);
+        assert!(preview.pages_use_svg());
+        let (w, h, rgba) = rasterize_svg(
+            preview.pages[0].svg.as_ref().unwrap(),
+            80,
+            120,
+        )
+        .expect("rasterize");
+        assert_eq!((w, h), (80, 120));
+        assert!(!rgba.is_empty());
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
     }
 }

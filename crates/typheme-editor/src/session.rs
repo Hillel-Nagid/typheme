@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::buffer::Buffer;
 use crate::diagnostic::Diagnostic;
 use crate::selection::{Caret, Selection};
@@ -16,6 +18,9 @@ pub enum Edit {
 pub struct Session {
     buffer: Buffer,
     selection: Selection,
+    /// Extra ranges from Ctrl+D (select next occurrence). Primary is `selection`.
+    occurrence_extras: Vec<Range<usize>>,
+    occurrence_needle: Option<String>,
     version: u64,
     diagnostic_version: u64,
     diagnostics: Vec<Diagnostic>,
@@ -35,6 +40,8 @@ impl Session {
         Self {
             buffer: Buffer::new(),
             selection: Selection::caret(0),
+            occurrence_extras: Vec::new(),
+            occurrence_needle: None,
             version: 0,
             diagnostic_version: 0,
             diagnostics: Vec::new(),
@@ -49,6 +56,8 @@ impl Session {
         Self {
             buffer: Buffer::from_text(text),
             selection: Selection::caret(0),
+            occurrence_extras: Vec::new(),
+            occurrence_needle: None,
             version: 0,
             diagnostic_version: 0,
             diagnostics: Vec::new(),
@@ -84,24 +93,88 @@ impl Session {
     }
 
     pub fn move_to(&mut self, offset: usize, extend: bool) {
+        self.clear_occurrences();
         let offset = offset.min(self.buffer.len_chars());
         self.selection.move_to(offset, extend);
     }
 
     pub fn move_caret_to(&mut self, mut caret: Caret, extend: bool) {
+        self.clear_occurrences();
         caret.offset = caret.offset.min(self.buffer.len_chars());
         self.selection.move_caret_to(caret, extend);
     }
 
     pub fn select_all(&mut self) {
+        self.clear_occurrences();
         self.selection = Selection::new(0, self.buffer.len_chars());
     }
 
     pub fn select(&mut self, anchor: usize, caret: Caret) {
+        self.clear_occurrences();
         self.selection = Selection::with_caret(
             anchor.min(self.buffer.len_chars()),
             Caret::new(caret.offset.min(self.buffer.len_chars()), caret.affinity),
         );
+    }
+
+    /// Ctrl+D: select the word under the caret, then each call adds the next match.
+    pub fn select_next_occurrence(&mut self) -> bool {
+        if !self.selection.has_range() {
+            let range = word_range_at(&self.buffer.as_text(), self.selection.caret_offset());
+            if range.start >= range.end {
+                return false;
+            }
+            self.selection = Selection::new(range.start, range.end);
+            self.occurrence_needle = Some(self.selected_text());
+            self.occurrence_extras.clear();
+            return true;
+        }
+
+        let needle = if let Some(needle) = self.occurrence_needle.clone() {
+            needle
+        } else {
+            let needle = self.selected_text();
+            self.occurrence_needle = Some(needle.clone());
+            needle
+        };
+        if needle.is_empty() {
+            return false;
+        }
+
+        let mut selected = self.occurrence_ranges();
+        selected.sort_by_key(|range| range.start);
+        let search_from = selected
+            .last()
+            .map(|range| range.end)
+            .unwrap_or_else(|| self.selection.range().end);
+
+        let Some(next) = next_unselected_match(&self.buffer, &needle, search_from, &selected)
+        else {
+            return false;
+        };
+
+        let primary = self.selection.range();
+        if !self.occurrence_extras.contains(&primary) && primary.start < primary.end {
+            self.occurrence_extras.push(primary);
+        }
+        self.selection = Selection::new(next.start, next.end);
+        true
+    }
+
+    pub fn occurrence_ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges = self.occurrence_extras.clone();
+        if self.selection.has_range() {
+            let primary = self.selection.range();
+            if !ranges.contains(&primary) {
+                ranges.push(primary);
+            }
+        }
+        ranges
+    }
+
+    fn clear_occurrences(&mut self) {
+        self.occurrence_extras.clear();
+        self.occurrence_needle = None;
     }
 
     pub fn move_word(&mut self, direction: i32, extend: bool) {
@@ -164,6 +237,7 @@ impl Session {
         if text.is_empty() && !self.selection.has_range() {
             return Vec::new();
         }
+        self.clear_occurrences();
         self.record_history();
         let mut edits = self.delete_selection();
         let offset = self.selection.caret_offset();
@@ -185,6 +259,7 @@ impl Session {
         if !self.selection.has_range() && self.selection.caret_offset() == 0 {
             return Vec::new();
         }
+        self.clear_occurrences();
         self.record_history();
         let edits = if self.selection.has_range() {
             self.delete_selection()
@@ -203,6 +278,7 @@ impl Session {
         if !self.selection.has_range() && self.selection.caret_offset() >= self.buffer.len_chars() {
             return Vec::new();
         }
+        self.clear_occurrences();
         self.record_history();
         let edits = if self.selection.has_range() {
             self.delete_selection()
@@ -283,6 +359,7 @@ impl Session {
     }
 
     fn restore(&mut self, entry: HistoryEntry) {
+        self.clear_occurrences();
         self.buffer = entry.buffer;
         self.selection = entry.selection;
         let text = self.buffer.as_text();
@@ -297,6 +374,58 @@ impl Session {
 
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return 0..0;
+    }
+    let mut index = offset.min(chars.len());
+    if index == chars.len() {
+        index = chars.len() - 1;
+    }
+    if !is_word_char(chars[index]) {
+        if index > 0 && is_word_char(chars[index - 1]) {
+            index -= 1;
+        } else {
+            return offset..offset;
+        }
+    }
+    let mut start = index;
+    let mut end = index + 1;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    start..end
+}
+
+fn next_unselected_match(
+    buffer: &Buffer,
+    needle: &str,
+    from: usize,
+    selected: &[Range<usize>],
+) -> Option<Range<usize>> {
+    let first = buffer
+        .find_next(needle, from)
+        .or_else(|| buffer.find_next(needle, 0))?;
+    let mut candidate = first.clone();
+    for _ in 0..selected.len().saturating_add(2) {
+        if !selected.contains(&candidate) {
+            return Some(candidate);
+        }
+        let next_from = candidate.end;
+        candidate = buffer
+            .find_next(needle, next_from)
+            .or_else(|| buffer.find_next(needle, 0))?;
+        if candidate == first {
+            return None;
+        }
+    }
+    None
 }
 
 impl Default for Session {
@@ -421,5 +550,23 @@ mod tests {
             session.selection().caret_offset(),
             session.buffer().len_chars()
         );
+    }
+
+    #[test]
+    fn ctrl_d_selects_word_then_next_occurrence() {
+        let mut session = Session::from_text("foo bar foo baz foo");
+        session.move_to(1, false);
+        assert!(session.select_next_occurrence());
+        assert_eq!(session.selected_text(), "foo");
+        assert_eq!(session.selection().range(), 0..3);
+        assert!(session.select_next_occurrence());
+        assert_eq!(session.selection().range(), 8..11);
+        let ranges = session.occurrence_ranges();
+        assert!(ranges.contains(&(0..3)));
+        assert!(ranges.contains(&(8..11)));
+        assert!(session.select_next_occurrence());
+        assert_eq!(session.selection().range(), 16..19);
+        assert_eq!(session.occurrence_ranges().len(), 3);
+        assert!(!session.select_next_occurrence());
     }
 }

@@ -36,6 +36,7 @@ tar = "0.4"
 xz2 = "0.1"
 arboard = "3.6"
 png = "0.18"
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

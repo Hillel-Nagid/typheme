@@ -7,8 +7,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
-use cosmic_text::Metrics;
-
 use crate::layout::{LayoutEngine, RasterPixmap, TextRect, VisualDirection};
 use crate::selection::{Affinity, Caret};
 use crate::typst_isolate::{Carry, carry_after, isolate_line};
@@ -171,7 +169,7 @@ impl LayoutEngine {
         let text_changed = !self.view.ready || self.view.epoch != epoch;
         self.view.width = width;
         self.view.font_size = font_size;
-        self.view.line_height = Metrics::relative(font_size, self.line_height_ratio).line_height;
+        self.view.line_height = crate::layout::snapped_metrics(font_size, self.line_height_ratio).line_height;
         if (self.view.advance_font - font_size).abs() > 0.01 || self.view.advance <= 0.0 {
             let rows = self.layout_rows("M", 10_000.0, font_size, 0, false, None);
             self.view.advance = rows

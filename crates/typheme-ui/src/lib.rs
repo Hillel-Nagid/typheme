@@ -13,7 +13,7 @@ pub enum Message {
 
 pub use chrome::{
     Action as ChromeAction, Chrome, DiagRow, DrawerMode, MenuId, Message as ChromeMessage,
-    find_bar, first_command, view as chrome_view,
+    find_bar, first_command, preferences_window, view as chrome_view,
 };
 pub use editor_canvas::{
     EDITOR_SCROLL_ID, EditorCanvas, Message as EditorMessage, scroll_offset_for_rect,

@@ -9,5 +9,6 @@ description = "iced 0.14 shell, desk/paper tokens, and chrome widgets."
 
 [dependencies]
 iced.workspace = true
+resvg.workspace = true
 typheme-preview.workspace = true
 typheme-editor.workspace = true
