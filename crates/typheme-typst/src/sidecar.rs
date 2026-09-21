@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::toolchain::TypstToolchain;
 use crate::{
-    CompileReq, ExportReq, PagePixmap, PreviewEvent, TypstBackend, TypstError,
+    AssetFile, CompileReq, ExportReq, PagePixmap, PreviewEvent, TypstBackend, TypstError,
     approximate_source_regions,
 };
 
@@ -44,6 +44,28 @@ impl SidecarBackend {
             fs::remove_file(&target)?;
         }
         fs::rename(temp, target)?;
+        Ok(())
+    }
+
+    fn write_assets(&self, assets: &[AssetFile]) -> Result<(), TypstError> {
+        for asset in assets {
+            let relative = Path::new(&asset.path);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(TypstError::Process(format!(
+                    "invalid asset path {}",
+                    asset.path
+                )));
+            }
+            let target = self.root.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(target, &asset.bytes)?;
+        }
         Ok(())
     }
 
@@ -115,6 +137,7 @@ impl SidecarBackend {
 impl TypstBackend for SidecarBackend {
     fn compile_preview(&mut self, req: CompileReq) -> Result<PreviewEvent, TypstError> {
         self.clear_pages()?;
+        self.write_assets(&req.assets)?;
         self.write_source(&req.source)?;
         self.ensure_watcher()?;
         let pages = self.wait_for_pages()?;
@@ -128,6 +151,7 @@ impl TypstBackend for SidecarBackend {
     }
 
     fn export_pdf(&mut self, req: ExportReq) -> Result<PathBuf, TypstError> {
+        self.write_assets(&req.assets)?;
         self.write_source(&req.source)?;
         let output = Command::new(&self.toolchain.executable)
             .current_dir(&self.root)
@@ -237,6 +261,7 @@ mod tests {
             .compile_preview(CompileReq {
                 source: "= Sidecar\nשלום".into(),
                 generation: 9,
+                assets: Vec::new(),
             })
             .expect("sidecar preview");
         assert_eq!(preview.generation, 9);

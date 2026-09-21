@@ -133,6 +133,16 @@ impl PreviewState {
         self.set_page(self.page.saturating_add(1))
     }
 
+    pub fn set_active_page_from_viewport(&mut self, page: u32) {
+        if !self.mode.is_frozen() && self.page_count > 0 {
+            self.page = page.clamp(1, self.page_count);
+        }
+    }
+
+    pub fn source_regions(&self) -> &[SourceRegion] {
+        &self.source_regions
+    }
+
     fn apply_now(&mut self, event: PreviewEvent) {
         self.generation = Generation(event.generation);
         self.page_count = event.pages.len() as u32;

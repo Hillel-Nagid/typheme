@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 iced.workspace = true
 tokio.workspace = true
+arboard.workspace = true
+png.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

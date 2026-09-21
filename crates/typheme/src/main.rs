@@ -4,21 +4,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::window;
-use iced::{Element, Size, Task, Theme, clipboard};
+use iced::{Element, Size, Subscription, Task, Theme, clipboard, keyboard};
 
-use typheme_typst::{
-    CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
-    SidecarBackend, TypstBackend, TypstToolchain, discover, install_latest,
-};
+use iced::widget::Id;
 use iced::widget::operation;
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::Id;
+use typheme_typst::{
+    CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
+    SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest, probe,
+};
 
 use typheme_ui::{
-    Chrome, ChromeMessage, EDITOR_SCROLL_ID, EditorCanvas, EditorMessage, Message as UiMessage,
-    Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette, PreviewCanvas, PreviewMessage, chrome_view,
-    find_bar, iced_theme,
+    Chrome, ChromeMessage, DrawerMode, EDITOR_SCROLL_ID, EditorCanvas, EditorMessage,
+    Message as UiMessage, Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette, PreviewCanvas,
+    PreviewMessage, chrome_view, find_bar, iced_theme,
 };
 
 const SAMPLE: &str = include_str!("../../../samples/bilingual-article.typ");
@@ -51,6 +52,7 @@ fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .title("Typheme")
         .theme(App::theme)
+        .subscription(App::subscription)
         .window(window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(PANE_MIN * 2.0, 480.0)),
@@ -68,6 +70,12 @@ struct App {
     editor: EditorCanvas,
     preview_canvas: PreviewCanvas,
     preview_visible: bool,
+    drawer: Option<DrawerMode>,
+    symbol_picker: bool,
+    symbol_query: String,
+    focus_mode: bool,
+    pre_focus_preview: bool,
+    pre_focus_drawer: Option<DrawerMode>,
     compile_error: Option<String>,
     export_path: Option<PathBuf>,
     maximized: bool,
@@ -82,15 +90,29 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     Ui(UiMessage),
-    Paste(Option<String>),
+    Shortcut(Key, Modifiers),
+    Paste(ClipboardPayload),
     PreviewCompiled(Result<PreviewEvent, String>),
     PdfExported(Result<Option<PathBuf>, String>),
     DocumentOpened(Box<Result<Option<Document>, String>>),
     DocumentSaved(Result<Option<PathBuf>, String>),
     WindowTarget(WindowAction, Option<window::Id>),
     ToolchainReady(Result<TypstToolchain, String>),
+    ToolchainChosen(Option<PathBuf>),
     PollDiagnostics,
+    WritingChecked {
+        draft_id: String,
+        version: u64,
+        issues: Vec<typheme_editor::SpellingIssue>,
+    },
     DraftSaved(Result<(), String>),
+}
+
+#[derive(Debug, Clone)]
+enum ClipboardPayload {
+    Image(Vec<u8>),
+    Text(String),
+    Empty,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,6 +190,12 @@ impl App {
             editor,
             preview_canvas: PreviewCanvas::new(),
             preview_visible: true,
+            drawer: None,
+            symbol_picker: false,
+            symbol_query: String::new(),
+            focus_mode: false,
+            pre_focus_preview: true,
+            pre_focus_drawer: None,
             compile_error: None,
             export_path: None,
             maximized: false,
@@ -188,6 +216,66 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Shortcut(key, modifiers) => {
+                let command = modifiers.command();
+                let alt = modifiers.alt();
+                let shift = modifiers.shift();
+                return match key.as_ref() {
+                    Key::Named(Named::Escape) if self.focus_mode => {
+                        self.toggle_focus();
+                        Task::none()
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("n") =>
+                    {
+                        self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::NewDocument)))
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("o") =>
+                    {
+                        self.open_document()
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("s") =>
+                    {
+                        self.save_document(false)
+                    }
+                    Key::Character(value)
+                        if command && alt && !shift && value.eq_ignore_ascii_case("s") =>
+                    {
+                        self.save_document(true)
+                    }
+                    Key::Character(value)
+                        if command && shift && !alt && value.eq_ignore_ascii_case("l") =>
+                    {
+                        self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleLabels)))
+                    }
+                    Key::Character(value)
+                        if command && shift && !alt && value.eq_ignore_ascii_case("p") =>
+                    {
+                        self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleSymbols)))
+                    }
+                    Key::Character(value)
+                        if command && shift && !alt && value.eq_ignore_ascii_case("f") =>
+                    {
+                        self.toggle_focus();
+                        Task::none()
+                    }
+                    Key::Character("=" | "+") if command && !alt => {
+                        self.preview_canvas.zoom_in();
+                        self.ensure_preview_page_visible()
+                    }
+                    Key::Character("-") if command && !alt => {
+                        self.preview_canvas.zoom_out();
+                        self.ensure_preview_page_visible()
+                    }
+                    Key::Character("0") if command && !alt => {
+                        self.preview_canvas.reset_zoom();
+                        self.ensure_preview_page_visible()
+                    }
+                    _ => Task::none(),
+                };
+            }
             Message::Ui(UiMessage::Chrome(ChromeMessage::TogglePreview)) => {
                 self.preview_visible = !self.preview_visible;
             }
@@ -199,7 +287,68 @@ impl App {
                 return self.open_document();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::SaveDocument)) => {
-                return self.save_document();
+                return self.save_document(false);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SaveDocumentAs)) => {
+                return self.save_document(true);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleOutline)) => {
+                self.drawer =
+                    (self.drawer != Some(DrawerMode::Outline)).then_some(DrawerMode::Outline);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleLabels)) => {
+                self.drawer =
+                    (self.drawer != Some(DrawerMode::Labels)).then_some(DrawerMode::Labels);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::JumpToStructure(offset))) => {
+                self.document_mut().session.move_to(offset, false);
+                self.sync_editor();
+                let caret = self.document().session.selection().caret_offset();
+                self.document_mut().preview.follow_caret(caret);
+                self.sync_preview();
+                return Task::batch([
+                    self.ensure_caret_visible(),
+                    self.ensure_preview_highlight_visible(),
+                ]);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleSymbols)) => {
+                self.symbol_picker = !self.symbol_picker;
+                if !self.symbol_picker {
+                    self.symbol_query.clear();
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SymbolQueryChanged(query))) => {
+                self.symbol_query = query;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::InsertSymbol(symbol))) => {
+                self.symbol_picker = false;
+                self.symbol_query.clear();
+                return self.update(Message::Ui(UiMessage::Editor(EditorMessage::Insert(
+                    symbol,
+                ))));
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleFocus)) => {
+                self.toggle_focus();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleTheme)) => {
+                self.mode = match self.mode {
+                    Mode::Light => Mode::Dark,
+                    Mode::Dark => Mode::Light,
+                };
+                self.editor
+                    .set_color(Palette::for_mode(self.mode).text_primary);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ChooseToolchain)) => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose Typst executable")
+                            .pick_file()
+                            .await
+                            .map(|handle| handle.path().to_path_buf())
+                    },
+                    Message::ToolchainChosen,
+                );
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::DragWindow)) => {
                 return self.window_target(WindowAction::Drag);
@@ -220,12 +369,15 @@ impl App {
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomIn)) => {
                 self.preview_canvas.zoom_in();
+                return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomOut)) => {
                 self.preview_canvas.zoom_out();
+                return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomReset)) => {
                 self.preview_canvas.reset_zoom();
+                return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PrevPage)) => {
                 if self.document_mut().preview.prev_page() {
@@ -261,16 +413,20 @@ impl App {
                     self.document_mut().session.move_to(range.start, false);
                     self.document_mut().session.move_to(range.end, true);
                     self.sync_editor();
+                    return self.ensure_caret_visible();
                 }
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ReplaceCurrent)) => {
                 let replacement = self.document().find.replacement.clone();
                 if self.document_mut().replace_current(&replacement) {
+                    self.document_mut().refresh_settings();
                     self.sync_editor();
                     self.sync_lsp();
                     return Task::batch([
+                        self.ensure_caret_visible(),
                         self.schedule_compile(Duration::from_millis(180)),
                         Self::poll_diagnostics_task(),
+                        self.writing_check_task(),
                         self.autosave_task(),
                     ]);
                 }
@@ -286,6 +442,16 @@ impl App {
             })) => {
                 self.preview_canvas
                     .set_viewport(offset_y, viewport_w, viewport_h);
+                let page = self.preview_canvas.active_page_for_offset(offset_y);
+                self.document_mut()
+                    .preview
+                    .set_active_page_from_viewport(page);
+                self.sync_preview();
+            }
+            Message::Ui(UiMessage::Preview(PreviewMessage::JumpToSource(offset))) => {
+                self.document_mut().session.move_to(offset, false);
+                self.sync_editor();
+                return self.ensure_caret_visible();
             }
             Message::Ui(UiMessage::Editor(message)) => {
                 if let EditorMessage::Scrolled {
@@ -304,9 +470,11 @@ impl App {
                         | EditorMessage::Cut
                         | EditorMessage::Undo
                         | EditorMessage::Redo
+                        | EditorMessage::Complete
                 );
                 let task = self.update_editor(message);
                 if text_changed {
+                    self.document_mut().refresh_settings();
                     let query = self.document().find.query.clone();
                     if !query.is_empty() {
                         self.document_mut().update_find(query);
@@ -328,27 +496,42 @@ impl App {
                         preview_scroll,
                         self.schedule_compile(Duration::from_millis(180)),
                         Self::poll_diagnostics_task(),
+                        self.writing_check_task(),
                         self.autosave_task(),
                     ])
                 } else {
                     Task::batch([task, scroll, preview_scroll])
                 };
             }
-            Message::Paste(Some(text)) => {
+            Message::Paste(payload) => {
+                let text = match payload {
+                    ClipboardPayload::Image(png) => {
+                        let path = self.document_mut().add_image_asset(png);
+                        format!("#image(\"{path}\")")
+                    }
+                    ClipboardPayload::Text(text) => text,
+                    ClipboardPayload::Empty => return Task::none(),
+                };
                 self.document_mut().session.insert(&text);
+                self.document_mut().refresh_settings();
                 let query = self.document().find.query.clone();
                 if !query.is_empty() {
                     self.document_mut().update_find(query);
                 }
                 self.sync_editor();
                 self.sync_lsp();
+                let caret = self.document().session.selection().caret_offset();
+                self.document_mut().preview.follow_caret(caret);
+                self.sync_preview();
                 return Task::batch([
+                    self.ensure_caret_visible(),
+                    self.ensure_preview_highlight_visible(),
                     self.schedule_compile(Duration::from_millis(180)),
                     Self::poll_diagnostics_task(),
+                    self.writing_check_task(),
                     self.autosave_task(),
                 ]);
             }
-            Message::Paste(None) => {}
             Message::PreviewCompiled(Ok(event)) => {
                 self.compile_error = None;
                 self.document_mut().preview.apply_compile(event);
@@ -413,6 +596,18 @@ impl App {
                 self.typst_version = "embedded fallback".into();
                 self.compile_error = Some(error);
             }
+            Message::ToolchainChosen(Some(path)) => {
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || probe(path, ToolchainSource::Explicit))
+                            .await
+                            .map_err(|error| format!("toolchain worker failed: {error}"))?
+                            .map_err(|error| error.to_string())
+                    },
+                    Message::ToolchainReady,
+                );
+            }
+            Message::ToolchainChosen(None) => {}
             Message::PollDiagnostics => {
                 if let Some(client) = &self.lsp
                     && let Some((version, diagnostics)) =
@@ -422,6 +617,18 @@ impl App {
                         .session
                         .set_diagnostics(version, diagnostics)
                 {
+                    self.sync_editor();
+                }
+            }
+            Message::WritingChecked {
+                draft_id,
+                version,
+                issues,
+            } => {
+                if self.document().draft_id == draft_id
+                    && self.document().session.version() == version
+                {
+                    self.document_mut().spelling = issues;
                     self.sync_editor();
                 }
             }
@@ -493,7 +700,38 @@ impl App {
                     return clipboard::write(selected);
                 }
             }
-            EditorMessage::Paste => return clipboard::read().map(Message::Paste),
+            EditorMessage::Paste => {
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(read_clipboard)
+                            .await
+                            .unwrap_or(ClipboardPayload::Empty)
+                    },
+                    Message::Paste,
+                );
+            }
+            EditorMessage::Complete => {
+                let text = self.document().session.buffer().as_text();
+                let offset = self.document().session.selection().caret_offset();
+                if let Some(completion) = typheme_editor::completions(&text, offset)
+                    .into_iter()
+                    .next()
+                {
+                    let chars: Vec<char> = text.chars().collect();
+                    let mut start = offset.min(chars.len());
+                    while start > 0
+                        && (chars[start - 1].is_alphanumeric()
+                            || matches!(chars[start - 1], '#' | '@' | '_'))
+                    {
+                        start -= 1;
+                    }
+                    self.document_mut().session.select(
+                        start,
+                        typheme_editor::Caret::new(offset, typheme_editor::Affinity::After),
+                    );
+                    self.document_mut().session.insert(completion.insert);
+                }
+            }
             EditorMessage::OpenFind => {
                 self.document_mut().find.open = true;
             }
@@ -506,9 +744,15 @@ impl App {
         let text = self.document().session.buffer().as_text();
         let selection = self.document().session.selection();
         let diagnostics = self.document().session.diagnostics().to_vec();
+        let spelling = self
+            .document()
+            .spelling
+            .iter()
+            .map(|issue| issue.range.clone())
+            .collect::<Vec<_>>();
         let find_matches = self.document().find.matches.clone();
         self.editor
-            .set_document(text, selection, &diagnostics, &find_matches);
+            .set_document(text, selection, &diagnostics, &spelling, &find_matches);
     }
 
     fn ensure_caret_visible(&self) -> Task<Message> {
@@ -539,15 +783,20 @@ impl App {
     }
 
     fn ensure_preview_page_visible(&self) -> Task<Message> {
-        // New page: snap preview scroll to top (unless Frozen — no scrollable).
         if self.document().preview.mode.is_frozen() {
             return Task::none();
         }
+        let Some(offset_y) = self
+            .preview_canvas
+            .scroll_offset_for_page(self.document().preview.page)
+        else {
+            return Task::none();
+        };
         operation::scroll_to(
             Id::new(PREVIEW_SCROLL_ID),
             AbsoluteOffset {
                 x: None,
-                y: Some(0.0),
+                y: Some(offset_y),
             },
         )
     }
@@ -596,6 +845,27 @@ impl App {
         )
     }
 
+    fn writing_check_task(&self) -> Task<Message> {
+        let draft_id = self.document().draft_id.clone();
+        let version = self.document().session.version();
+        let text = self.document().session.buffer().as_text();
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(280)).await;
+                let issues =
+                    tokio::task::spawn_blocking(move || typheme_editor::spellcheck(&text).1)
+                        .await
+                        .unwrap_or_default();
+                (draft_id, version, issues)
+            },
+            |(draft_id, version, issues)| Message::WritingChecked {
+                draft_id,
+                version,
+                issues,
+            },
+        )
+    }
+
     fn autosave_task(&self) -> Task<Message> {
         let payload = self.document().draft_payload();
         let version = self.document().session.version();
@@ -628,6 +898,7 @@ impl App {
         let generation = self.document_mut().preview.request_compile().0;
         self.latest_generation.store(generation, Ordering::Release);
         let source = self.document().session.buffer().as_text();
+        let assets = self.document().assets.clone();
         let backend = Arc::clone(&self.backend);
         let latest_generation = Arc::clone(&self.latest_generation);
         Task::perform(
@@ -647,7 +918,11 @@ impl App {
                     backend
                         .lock()
                         .map_err(|_| "Typst backend lock was poisoned".to_owned())?
-                        .compile_preview(CompileReq { source, generation })
+                        .compile_preview(CompileReq {
+                            source,
+                            generation,
+                            assets,
+                        })
                         .map_err(|error| error.to_string())
                 })
                 .await
@@ -659,6 +934,7 @@ impl App {
 
     fn export_pdf(&self) -> Task<Message> {
         let source = self.document().session.buffer().as_text();
+        let assets = self.document().assets.clone();
         let suggested = self
             .document()
             .path
@@ -682,7 +958,11 @@ impl App {
                     backend
                         .lock()
                         .map_err(|_| "Typst backend lock was poisoned".to_owned())?
-                        .export_pdf(ExportReq { source, dest })
+                        .export_pdf(ExportReq {
+                            source,
+                            dest,
+                            assets,
+                        })
                         .map(Some)
                         .map_err(|error| error.to_string())
                 })
@@ -714,9 +994,12 @@ impl App {
         )
     }
 
-    fn save_document(&self) -> Task<Message> {
-        let current_path = self.document().path.clone();
+    fn save_document(&self, force_dialog: bool) -> Task<Message> {
+        let current_path = (!force_dialog)
+            .then(|| self.document().path.clone())
+            .flatten();
         let text = self.document().session.buffer().as_text();
+        let assets = self.document().assets.clone();
         Task::perform(
             async move {
                 let path = if let Some(path) = current_path {
@@ -732,7 +1015,7 @@ impl App {
                     };
                     handle.path().to_path_buf()
                 };
-                let payload = document::SavePayload { path, text };
+                let payload = document::SavePayload { path, text, assets };
                 tokio::task::spawn_blocking(move || payload.write())
                     .await
                     .map_err(|error| format!("save worker failed: {error}"))?
@@ -749,6 +1032,21 @@ impl App {
 
     fn document_mut(&mut self) -> &mut Document {
         &mut self.documents[self.active_document]
+    }
+
+    fn toggle_focus(&mut self) {
+        if self.focus_mode {
+            self.focus_mode = false;
+            self.preview_visible = self.pre_focus_preview;
+            self.drawer = self.pre_focus_drawer;
+        } else {
+            self.pre_focus_preview = self.preview_visible;
+            self.pre_focus_drawer = self.drawer;
+            self.focus_mode = true;
+            self.preview_visible = false;
+            self.drawer = None;
+            self.symbol_picker = false;
+        }
     }
 
     fn add_document(&mut self, document: Document) {
@@ -795,8 +1093,15 @@ impl App {
                 path.display()
             )
         } else {
+            let settings = &self.document().settings;
+            let lang = settings.language.as_deref().unwrap_or("HE/EN");
+            let direction = match settings.direction {
+                typheme_editor::TextDirection::Ltr => "ltr",
+                typheme_editor::TextDirection::Rtl => "rtl",
+                typheme_editor::TextDirection::Auto => "auto",
+            };
             format!(
-                "HE/EN · {} diagnostics · Typst {} · {}",
+                "{lang} · {direction} · {} errors · Typst {} · {}",
                 self.document().session.diagnostics().len(),
                 self.typst_version,
                 self.lsp_pair
@@ -813,6 +1118,24 @@ impl App {
                 page_count: self.document().preview.page_count,
                 zoom_percent: self.preview_canvas.zoom_percent(),
                 status,
+                drawer: self.drawer,
+                headings: self
+                    .document()
+                    .structure
+                    .headings
+                    .iter()
+                    .map(|heading| (heading.level, heading.title.clone(), heading.offset))
+                    .collect(),
+                labels: self
+                    .document()
+                    .structure
+                    .labels
+                    .iter()
+                    .map(|label| (label.name.clone(), label.offset))
+                    .collect(),
+                symbol_picker: self.symbol_picker,
+                symbol_query: self.symbol_query.clone(),
+                focus_mode: self.focus_mode,
             },
             self.editor.view(),
             self.preview_canvas.view(),
@@ -824,6 +1147,38 @@ impl App {
     fn theme(&self) -> Theme {
         iced_theme(self.mode)
     }
+
+    fn subscription(&self) -> Subscription<Message> {
+        iced::event::listen_with(|event, _status, _window| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                Some(Message::Shortcut(key, modifiers))
+            }
+            _ => None,
+        })
+    }
+}
+
+fn read_clipboard() -> ClipboardPayload {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return ClipboardPayload::Empty;
+    };
+    if let Ok(image) = clipboard.get_image() {
+        let mut png = Vec::new();
+        let encoded = (|| -> Result<(), png::EncodingError> {
+            let mut encoder = png::Encoder::new(&mut png, image.width as u32, image.height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(image.bytes.as_ref())
+        })();
+        if encoded.is_ok() {
+            return ClipboardPayload::Image(png);
+        }
+    }
+    clipboard
+        .get_text()
+        .map(ClipboardPayload::Text)
+        .unwrap_or(ClipboardPayload::Empty)
 }
 
 #[cfg(test)]
@@ -843,6 +1198,7 @@ mod tests {
             .compile_preview(CompileReq {
                 source: document.session.buffer().as_text(),
                 generation: 1,
+                assets: Vec::new(),
             })
             .expect("preview");
         let mut state = PreviewState::new();
@@ -856,6 +1212,7 @@ mod tests {
             .export_pdf(ExportReq {
                 source: document.session.buffer().as_text(),
                 dest: dest.clone(),
+                assets: Vec::new(),
             })
             .expect("PDF");
         assert!(std::fs::metadata(&dest).expect("PDF metadata").len() > 100);
@@ -872,6 +1229,7 @@ mod tests {
             .compile_preview(CompileReq {
                 source: "= First\nשלום".into(),
                 generation: 1,
+                assets: Vec::new(),
             })
             .expect("first preview");
         let mut state = PreviewState::new();
@@ -882,6 +1240,7 @@ mod tests {
             .compile_preview(CompileReq {
                 source: "= Second\nעברית English".into(),
                 generation: 2,
+                assets: Vec::new(),
             })
             .expect("second preview");
         assert!(!state.apply_compile(second));
@@ -892,6 +1251,7 @@ mod tests {
             .export_pdf(ExportReq {
                 source: "= PDF\nשלום".into(),
                 dest: dest.clone(),
+                assets: Vec::new(),
             })
             .expect("real PDF");
         assert!(
@@ -900,5 +1260,31 @@ mod tests {
                 .starts_with(b"%PDF-")
         );
         let _ = std::fs::remove_file(dest);
+    }
+
+    #[test]
+    fn embedded_preview_resolves_pasted_image_assets() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("PNG header");
+            writer
+                .write_image_data(&[0x0f, 0x5c, 0x61, 0xff])
+                .expect("PNG pixel");
+        }
+        let mut backend = InProcessBackend::default();
+        let event = backend
+            .compile_preview(CompileReq {
+                source: "#image(\"assets/pixel.png\", width: 12pt)".into(),
+                generation: 1,
+                assets: vec![typheme_typst::AssetFile {
+                    path: "assets/pixel.png".into(),
+                    bytes: png_bytes,
+                }],
+            })
+            .expect("embedded asset preview");
+        assert!(!event.pages.is_empty());
     }
 }

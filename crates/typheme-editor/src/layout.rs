@@ -203,6 +203,52 @@ impl LayoutEngine {
             pixels,
         }
     }
+
+    /// Rasterize only a vertical viewport while retaining document-space layout.
+    /// This keeps long documents off the synchronous keystroke paint path.
+    pub fn rasterize_window(
+        &mut self,
+        text: &str,
+        width: f32,
+        window_y: f32,
+        window_height: f32,
+        font_size: f32,
+        color: [u8; 4],
+    ) -> RasterPixmap {
+        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        self.buffer.set_metrics(metrics);
+        self.buffer.set_size(Some(width.max(1.0)), None);
+        let color = Color::rgba(color[0], color[1], color[2], color[3]);
+        let shaped = typst_isolate::with_ltr_isolates(text);
+        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
+        let spans = syntax_spans(&shaped, &default_attrs);
+        self.buffer
+            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let w = width.max(1.0).ceil() as u32;
+        let h = window_height.max(1.0).ceil() as u32;
+        let offset = window_y.max(0.0).floor() as i32;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        self.buffer.draw(
+            &mut self.font_system,
+            &mut self.swash,
+            color,
+            |x, y, gw, gh, pixel| {
+                blit_rect(
+                    &mut pixels,
+                    [w, h],
+                    [x, y - offset, gw as i32, gh as i32],
+                    pixel,
+                );
+            },
+        );
+        RasterPixmap {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,7 +433,7 @@ impl ShapedDoc {
         let Some(line) = self.closest_line(y) else {
             return Caret::default();
         };
-        let stops = line.caret_stops();
+        let stops = line.caret_stops(self.width);
         stops
             .into_iter()
             .min_by(|a, b| {
@@ -403,7 +449,7 @@ impl ShapedDoc {
     pub fn caret_rect(&self, caret: Caret) -> TextRect {
         let mut fallback = None;
         for line in &self.lines {
-            for stop in line.caret_stops() {
+            for stop in line.caret_stops(self.width) {
                 if stop.caret.offset != caret.offset {
                     continue;
                 }
@@ -468,7 +514,7 @@ impl ShapedDoc {
             .lines
             .iter()
             .map(|line| {
-                let mut stops = line.caret_stops();
+                let mut stops = line.caret_stops(self.width);
                 stops.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
                 stops.dedup_by(|a, b| (a.x - b.x).abs() < 0.1 && a.caret == b.caret);
                 (line.top, stops)
@@ -508,8 +554,36 @@ impl ShapedDoc {
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let current = self.caret_rect(caret);
-        let target_y = current.y + current.height / 2.0 + self.line_height * lines as f32;
-        self.hit_test(current.x, target_y)
+        self.move_vertical_at(caret, lines, current.x)
+    }
+
+    pub fn move_vertical_at(&self, caret: Caret, lines: i32, preferred_x: f32) -> Caret {
+        let current = self.caret_rect(caret);
+        let current_line = self
+            .lines
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.top - current.y)
+                    .abs()
+                    .partial_cmp(&(b.top - current.y).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map_or(0, |(index, _)| index);
+        let target_line = (current_line as i32 + lines)
+            .clamp(0, self.lines.len().saturating_sub(1) as i32) as usize;
+        let Some(line) = self.lines.get(target_line) else {
+            return caret;
+        };
+        line.caret_stops(self.width)
+            .into_iter()
+            .min_by(|a, b| {
+                (a.x - preferred_x)
+                    .abs()
+                    .partial_cmp(&(b.x - preferred_x).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map_or(caret, |stop| stop.caret)
     }
 
     fn closest_line(&self, y: f32) -> Option<&ShapedLine> {
@@ -620,10 +694,10 @@ impl ShapedDoc {
 }
 
 impl ShapedLine {
-    fn caret_stops(&self) -> Vec<CaretStop> {
+    fn caret_stops(&self, doc_width: f32) -> Vec<CaretStop> {
         if self.glyphs.is_empty() {
             return vec![CaretStop {
-                x: 0.0,
+                x: if self.rtl { doc_width } else { 0.0 },
                 caret: Caret::new(self.start_char, Affinity::After),
             }];
         }

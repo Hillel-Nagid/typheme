@@ -174,7 +174,6 @@ fn move_visual_onto_empty_line_exists() {
     );
 }
 
-
 #[test]
 fn move_vertical_across_empty_lines() {
     let mut engine = LayoutEngine::new();
@@ -185,7 +184,8 @@ fn move_vertical_across_empty_lines() {
     let mid = doc.move_vertical(start, 1);
     let end = doc.move_vertical(mid, 1);
     assert_eq!(
-        mid.offset, 3,
+        mid.offset,
+        3,
         "Down from line0 should land on empty line offset 3; start={start:?} mid={mid:?}\n{}",
         doc.debug_dump()
     );
@@ -196,7 +196,8 @@ fn move_vertical_across_empty_lines() {
     );
     let back = doc.move_vertical(end, -1);
     assert_eq!(
-        back.offset, 3,
+        back.offset,
+        3,
         "Up from line2 should hit empty line; end={end:?} back={back:?}\n{}",
         doc.debug_dump()
     );
@@ -211,6 +212,29 @@ fn empty_line_caret_rect_has_nonzero_height() {
     assert!(
         rect.height > 1.0,
         "empty-line caret must have line height for scroll-into-view; {rect:?}\n{}",
+        doc.debug_dump()
+    );
+}
+
+#[test]
+fn vertical_goal_x_survives_blank_line_in_hebrew() {
+    let mut engine = LayoutEngine::new();
+    let text = "שלום\n\nעולם";
+    let doc = engine.shape(text, 400.0, 14.0);
+    let start = doc.hit_test(360.0, doc.lines[0].top + 5.0);
+    let preferred_x = doc.caret_rect(start).x;
+    let blank = doc.move_vertical_at(start, 1, preferred_x);
+    let next = doc.move_vertical_at(blank, 1, preferred_x);
+    assert_eq!(blank.offset, 5, "{}", doc.debug_dump());
+    assert!(
+        next.offset >= 6,
+        "sticky visual column should reach the next Hebrew line; next={next:?}\n{}",
+        doc.debug_dump()
+    );
+    let next_x = doc.caret_rect(next).x;
+    assert!(
+        (next_x - preferred_x).abs() < 12.0,
+        "sticky X drifted: {preferred_x} -> {next_x}\n{}",
         doc.debug_dump()
     );
 }

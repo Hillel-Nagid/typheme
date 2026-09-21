@@ -56,6 +56,7 @@ pub enum Message {
     Copy,
     Cut,
     Paste,
+    Complete,
     OpenFind,
     Scrolled {
         offset_y: f32,
@@ -79,6 +80,7 @@ pub struct EditorCanvas {
     text: String,
     selection: Selection,
     diagnostics: Vec<Diagnostic>,
+    spelling_issues: Vec<Range<usize>>,
     find_matches: Vec<Range<usize>>,
     color: Color,
     font_size: f32,
@@ -87,6 +89,7 @@ pub struct EditorCanvas {
     last_width: Cell<f32>,
     scroll_offset_y: Cell<f32>,
     viewport_height: Cell<f32>,
+    vertical_goal_x: Cell<Option<f32>>,
     /// Reused across hit-test / caret / selection paints within a frame.
     shaped: RefCell<Option<CachedShape>>,
 }
@@ -104,6 +107,7 @@ impl EditorCanvas {
             text: text.into(),
             selection: Selection::caret(0),
             diagnostics: Vec::new(),
+            spelling_issues: Vec::new(),
             find_matches: Vec::new(),
             color,
             font_size: FONT_SIZE_EDITOR,
@@ -111,7 +115,8 @@ impl EditorCanvas {
             cache: Cache::new(),
             last_width: Cell::new(1.0),
             scroll_offset_y: Cell::new(0.0),
-            viewport_height: Cell::new(1.0),
+            viewport_height: Cell::new(600.0),
+            vertical_goal_x: Cell::new(None),
             shaped: RefCell::new(None),
         }
     }
@@ -121,6 +126,7 @@ impl EditorCanvas {
         text: impl Into<String>,
         selection: Selection,
         diagnostics: &[Diagnostic],
+        spelling_issues: &[Range<usize>],
         find_matches: &[Range<usize>],
     ) {
         let text = text.into();
@@ -130,8 +136,12 @@ impl EditorCanvas {
             self.shaped.borrow_mut().take();
         }
         self.selection = selection;
-        self.diagnostics.clone_from_slice(diagnostics);
-        self.find_matches.clone_from_slice(find_matches);
+        self.diagnostics.clear();
+        self.diagnostics.extend_from_slice(diagnostics);
+        self.spelling_issues.clear();
+        self.spelling_issues.extend_from_slice(spelling_issues);
+        self.find_matches.clear();
+        self.find_matches.extend_from_slice(find_matches);
     }
 
     pub fn set_color(&mut self, color: Color) {
@@ -142,9 +152,15 @@ impl EditorCanvas {
     }
 
     pub fn set_viewport(&mut self, offset_y: f32, viewport_h: f32) {
-        self.scroll_offset_y.set(offset_y.max(0.0));
+        let offset_y = offset_y.max(0.0);
+        let changed = (self.scroll_offset_y.get() - offset_y).abs() > 1.0
+            || (self.viewport_height.get() - viewport_h).abs() > 1.0;
+        self.scroll_offset_y.set(offset_y);
         if viewport_h > 1.0 {
             self.viewport_height.set(viewport_h);
+        }
+        if changed {
+            self.cache.clear();
         }
     }
 
@@ -177,7 +193,14 @@ impl EditorCanvas {
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.move_vertical(caret, lines))
+        self.with_shaped(width, |doc| {
+            let x = self
+                .vertical_goal_x
+                .get()
+                .unwrap_or_else(|| doc.caret_rect(caret).x);
+            self.vertical_goal_x.set(Some(x));
+            doc.move_vertical_at(caret, lines, x)
+        })
     }
 
     /// If the caret is outside the visible viewport, returns the absolute Y
@@ -249,10 +272,14 @@ impl EditorCanvas {
                 (self.color.b * 255.0).round() as u8,
                 (self.color.a * 255.0).round() as u8,
             ];
-            let pixmap = self.engine.borrow_mut().rasterize(
+            let overscan = 64.0;
+            let window_y = (self.scroll_offset_y.get() - overscan).max(0.0);
+            let window_height = self.viewport_height.get() + overscan * 2.0;
+            let pixmap = self.engine.borrow_mut().rasterize_window(
                 &self.text,
                 bounds.width,
-                bounds.height,
+                window_y,
+                window_height,
                 self.font_size,
                 color,
             );
@@ -262,7 +289,7 @@ impl EditorCanvas {
             let size = Size::new(pixmap.width as f32, pixmap.height as f32);
             let handle = Handle::from_rgba(pixmap.width, pixmap.height, pixmap.pixels);
             frame.draw_image(
-                Rectangle::new(Point::ORIGIN, size),
+                Rectangle::new(Point::new(0.0, window_y), size),
                 Image::new(handle)
                     .filter_method(FilterMethod::Nearest)
                     .snap(true),
@@ -351,6 +378,36 @@ impl EditorCanvas {
         }
         frame.into_geometry()
     }
+
+    fn paint_spelling(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let ranges = self.spelling_issues.clone();
+        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
+            ranges
+                .iter()
+                .flat_map(|range| doc.selection_rects(Selection::new(range.start, range.end)))
+                .collect()
+        });
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for rect in rects {
+            let y = rect.y + rect.height - 1.0;
+            let mut x = rect.x;
+            while x < rect.x + rect.width {
+                let path = Path::new(|builder| {
+                    builder.move_to(Point::new(x, y));
+                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
+                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
+                });
+                frame.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_width(1.0)
+                        .with_color(Color::from_rgb(0.88, 0.55, 0.12)),
+                );
+                x += 4.0;
+            }
+        }
+        frame.into_geometry()
+    }
 }
 
 /// Pure scroll-into-view math (unit-tested). Returns new absolute Y if a scroll is needed.
@@ -382,6 +439,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
 
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                self.vertical_goal_x.set(None);
                 let Some(point) = cursor.position_in(bounds) else {
                     state.focused = false;
                     state.dragging = false;
@@ -454,6 +512,12 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
             }) if state.focused => {
                 let extend = modifiers.shift();
                 let command = modifiers.command();
+                if !matches!(
+                    key.as_ref(),
+                    Key::Named(Named::ArrowUp | Named::ArrowDown | Named::PageUp | Named::PageDown)
+                ) {
+                    self.vertical_goal_x.set(None);
+                }
                 match key.as_ref() {
                     Key::Named(Named::ArrowLeft) if command => publish(Message::MoveWord {
                         direction: -1,
@@ -478,15 +542,19 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                         publish(Message::MoveVertical { lines: 1, extend })
                     }
                     Key::Named(Named::Home) if command => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveDocumentBoundary { end: false, extend })
                     }
                     Key::Named(Named::End) if command => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveDocumentBoundary { end: true, extend })
                     }
                     Key::Named(Named::Home) => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveLineBoundary { end: false, extend })
                     }
                     Key::Named(Named::End) => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveLineBoundary { end: true, extend })
                     }
                     Key::Named(Named::PageUp) => publish(Message::MoveVertical {
@@ -501,25 +569,47 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Named(Named::Delete) => publish(Message::Delete),
                     Key::Named(Named::Enter) => publish(Message::Insert("\n".into())),
                     Key::Named(Named::Tab) => publish(Message::Insert("\t".into())),
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("a") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("a") =>
+                    {
                         publish(Message::SelectAll)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("c") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("c") =>
+                    {
                         publish(Message::Copy)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("x") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("x") =>
+                    {
                         publish(Message::Cut)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("v") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("v") =>
+                    {
                         publish(Message::Paste)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("f") => {
+                    Key::Character(" ") if command => publish(Message::Complete),
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("f") =>
+                    {
                         publish(Message::OpenFind)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("s") => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::SaveDocument))
-                            .and_capture(),
-                    ),
                     Key::Character(value)
                         if command && extend && value.eq_ignore_ascii_case("z") =>
                     {
@@ -531,18 +621,6 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Character(value) if command && value.eq_ignore_ascii_case("y") => {
                         publish(Message::Redo)
                     }
-                    Key::Character("=" | "+") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomIn))
-                            .and_capture(),
-                    ),
-                    Key::Character("-") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomOut))
-                            .and_capture(),
-                    ),
-                    Key::Character("0") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomReset))
-                            .and_capture(),
-                    ),
                     _ if !command && !modifiers.alt() => text
                         .as_ref()
                         .filter(|value| !value.chars().any(char::is_control))
@@ -581,6 +659,9 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         layers.push(self.paint_document(renderer, bounds));
         if !self.diagnostics.is_empty() {
             layers.push(self.paint_diagnostics(renderer, bounds));
+        }
+        if !self.spelling_issues.is_empty() {
+            layers.push(self.paint_spelling(renderer, bounds));
         }
         if state.focused && !self.selection.has_range() {
             layers.push(self.paint_caret(renderer, bounds));
@@ -682,5 +763,14 @@ mod tests {
         };
         let next = scroll_offset_for_rect(rect, 400.0, 200.0).expect("should scroll up");
         assert!(next < 50.0, "expected near-top scroll, got {next}");
+    }
+
+    #[test]
+    fn overlay_ranges_can_change_length_between_frames() {
+        let mut editor = EditorCanvas::new("hello", Color::BLACK);
+        let spelling = vec![0..2, 2..5];
+        let matches = vec![1..2, 3..4];
+        editor.set_document("hello", Selection::caret(0), &[], &spelling, &matches);
+        editor.set_document("hello", Selection::caret(0), &[], &[], &[]);
     }
 }

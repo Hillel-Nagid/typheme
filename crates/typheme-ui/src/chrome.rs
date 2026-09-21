@@ -1,5 +1,7 @@
-use iced::widget::{button, column, container, mouse_area, row, space, text, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, space, text, text_input,
+};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Shadow, Vector};
 
 use typheme_preview::FollowMode;
 
@@ -15,6 +17,16 @@ pub enum Message {
     NewDocument,
     OpenDocument,
     SaveDocument,
+    SaveDocumentAs,
+    ToggleOutline,
+    ToggleLabels,
+    JumpToStructure(usize),
+    ToggleSymbols,
+    SymbolQueryChanged(String),
+    InsertSymbol(String),
+    ToggleFocus,
+    ToggleTheme,
+    ChooseToolchain,
     DragWindow,
     MinimizeWindow,
     ToggleMaximizeWindow,
@@ -35,6 +47,12 @@ pub enum Message {
     CloseFind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerMode {
+    Outline,
+    Labels,
+}
+
 pub struct Chrome {
     pub palette: Palette,
     pub tabs: Vec<String>,
@@ -45,6 +63,12 @@ pub struct Chrome {
     pub page_count: u32,
     pub zoom_percent: u16,
     pub status: String,
+    pub drawer: Option<DrawerMode>,
+    pub headings: Vec<(u8, String, usize)>,
+    pub labels: Vec<(String, usize)>,
+    pub symbol_picker: bool,
+    pub symbol_query: String,
+    pub focus_mode: bool,
 }
 
 pub fn view<'a>(
@@ -55,31 +79,51 @@ pub fn view<'a>(
 ) -> Element<'a, AppMessage> {
     let p = chrome.palette;
 
+    let editor: Element<'_, AppMessage> = if let Some(mode) = chrome.drawer {
+        row![
+            structure_drawer(&chrome, mode),
+            hairline(p),
+            editor_pane(editor, p).width(Fill),
+        ]
+        .height(Fill)
+        .into()
+    } else {
+        editor_pane(editor, p).width(Fill).into()
+    };
+
     let body: Element<'_, AppMessage> = if chrome.preview_visible {
         row![
-            editor_pane(editor, p).width(Length::FillPortion(SPLIT_EDITOR)),
+            container(editor).width(Length::FillPortion(SPLIT_EDITOR)),
             hairline(p),
             preview_pane(&chrome, preview).width(Length::FillPortion(SPLIT_PREVIEW)),
         ]
         .height(Fill)
         .into()
     } else {
-        row![editor_pane(editor, p).width(Fill)].height(Fill).into()
+        row![editor].height(Fill).into()
     };
 
-    let mut layout = column![title_bar(&chrome), tab_strip(&chrome)];
+    let mut layout = if chrome.focus_mode {
+        column![]
+    } else {
+        column![title_bar(&chrome), tab_strip(&chrome)]
+    };
     if let Some(find) = find {
         layout = layout.push(find);
     }
-    layout = layout
-        .push(
-            container(body)
-                .padding(SPACE_WINDOW_INSET)
-                .width(Fill)
-                .height(Fill)
-                .style(move |_| fill(p.desk)),
-        )
-        .push(status_line(&chrome));
+    if chrome.symbol_picker {
+        layout = layout.push(symbol_picker(&chrome));
+    }
+    layout = layout.push(
+        container(body)
+            .padding(SPACE_WINDOW_INSET)
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| fill(p.desk)),
+    );
+    if !chrome.focus_mode {
+        layout = layout.push(status_line(&chrome));
+    }
 
     container(layout.width(Fill).height(Fill))
         .width(Fill)
@@ -122,6 +166,50 @@ pub fn find_bar<'a>(
     .into()
 }
 
+fn symbol_picker(chrome: &Chrome) -> Element<'static, AppMessage> {
+    const SYMBOLS: &[(&str, &str)] = &[
+        ("alpha", "α"),
+        ("beta", "β"),
+        ("gamma", "γ"),
+        ("lambda", "λ"),
+        ("sum", "∑"),
+        ("integral", "∫"),
+        ("arrow right", "→"),
+        ("arrow left", "←"),
+        ("not equal", "≠"),
+        ("approximately", "≈"),
+        ("infinity", "∞"),
+        ("hebrew alef", "א"),
+    ];
+    let p = chrome.palette;
+    let query = chrome.symbol_query.to_lowercase();
+    let mut results = row![
+        text_input("Search symbols", &chrome.symbol_query)
+            .on_input(|value| AppMessage::Chrome(Message::SymbolQueryChanged(value)))
+            .padding([5, 8])
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    for (name, symbol) in SYMBOLS
+        .iter()
+        .filter(|(name, symbol)| {
+            query.is_empty() || name.contains(&query) || symbol.contains(&query)
+        })
+        .take(8)
+    {
+        results = results.push(ghost_button_owned(
+            format!("{symbol} {name}"),
+            Message::InsertSymbol((*symbol).to_owned()),
+            p,
+        ));
+    }
+    results = results.push(ghost_button("×", Message::ToggleSymbols, p));
+    container(results.padding([4, 16]))
+        .width(Fill)
+        .style(move |_| fill(p.desk_elevated))
+        .into()
+}
+
 fn title_bar(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
     let preview_label = if chrome.preview_visible {
@@ -142,7 +230,14 @@ fn title_bar(chrome: &Chrome) -> Element<'static, AppMessage> {
             ghost_button("New", Message::NewDocument, p),
             ghost_button("Open", Message::OpenDocument, p),
             ghost_button("Save", Message::SaveDocument, p),
+            ghost_button("Save As", Message::SaveDocumentAs, p),
             ghost_button("Export PDF", Message::ExportPdf, p),
+            ghost_button("Outline", Message::ToggleOutline, p),
+            ghost_button("Labels", Message::ToggleLabels, p),
+            ghost_button("Symbols", Message::ToggleSymbols, p),
+            ghost_button("Focus", Message::ToggleFocus, p),
+            ghost_button("Theme", Message::ToggleTheme, p),
+            ghost_button("Typst…", Message::ChooseToolchain, p),
             ghost_button(preview_label, Message::TogglePreview, p),
             ghost_button("—", Message::MinimizeWindow, p),
             ghost_button("□", Message::ToggleMaximizeWindow, p),
@@ -208,6 +303,75 @@ fn tab_strip(chrome: &Chrome) -> Element<'static, AppMessage> {
     .height(SIZE_TABSTRIP)
     .style(move |_| fill(p.desk_elevated))
     .into()
+}
+
+fn structure_drawer(chrome: &Chrome, mode: DrawerMode) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let title = match mode {
+        DrawerMode::Outline => "Outline",
+        DrawerMode::Labels => "Labels",
+    };
+    let entries: Vec<(String, usize)> = match mode {
+        DrawerMode::Outline => chrome
+            .headings
+            .iter()
+            .map(|(level, title, offset)| {
+                (
+                    format!("{}{}", "  ".repeat(level.saturating_sub(1) as usize), title),
+                    *offset,
+                )
+            })
+            .collect(),
+        DrawerMode::Labels => chrome
+            .labels
+            .iter()
+            .map(|(name, offset)| (format!("<{name}>"), *offset))
+            .collect(),
+    };
+    let mut content = column![
+        row![
+            text(title).size(FONT_SIZE_UI).color(p.text_primary),
+            space::horizontal(),
+            ghost_button(
+                "×",
+                match mode {
+                    DrawerMode::Outline => Message::ToggleOutline,
+                    DrawerMode::Labels => Message::ToggleLabels,
+                },
+                p,
+            ),
+        ]
+        .align_y(Alignment::Center)
+    ]
+    .spacing(4);
+    if entries.is_empty() {
+        content = content.push(
+            text(format!("No {} found", title.to_lowercase()))
+                .size(FONT_SIZE_UI)
+                .color(p.text_mute),
+        );
+    } else {
+        for (label, offset) in entries {
+            content = content.push(
+                button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
+                    .on_press(AppMessage::Chrome(Message::JumpToStructure(offset)))
+                    .width(Fill)
+                    .padding([5, 6])
+                    .style(move |_, _| button::Style {
+                        background: None,
+                        text_color: p.text_secondary,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }),
+            );
+        }
+    }
+    container(scrollable(content).height(Fill))
+        .width(220)
+        .height(Fill)
+        .padding(10)
+        .style(move |_| fill(p.desk_elevated))
+        .into()
 }
 
 fn editor_pane(
@@ -388,6 +552,11 @@ fn paper(fill_color: Color, hairline: Color, radius: f32) -> container::Style {
             color: hairline,
             width: 1.0,
             radius: radius.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.05, 0.04, 0.03, 0.12),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
         },
         ..container::Style::default()
     }

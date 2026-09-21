@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use reqwest::blocking::Client;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -33,7 +34,7 @@ pub struct DiscoveryOptions {
 impl Default for DiscoveryOptions {
     fn default() -> Self {
         Self {
-            explicit: None,
+            explicit: env::var_os("TYPHEME_TYPST").map(PathBuf::from),
             managed_root: default_managed_root(),
         }
     }
@@ -93,17 +94,39 @@ pub fn probe(
 }
 
 pub fn install_latest(managed_root: &Path) -> Result<TypstToolchain, ToolchainError> {
+    let mut headers = HeaderMap::new();
+    if let Ok(token) = env::var("GITHUB_TOKEN") {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| ToolchainError::InvalidToken)?;
+        headers.insert(AUTHORIZATION, value);
+    }
     let client = Client::builder()
         .user_agent("Typheme/0.1")
+        .default_headers(headers)
         .build()
         .map_err(ToolchainError::Http)?;
-    let release: GithubRelease = client
+    let release_result = client
         .get("https://api.github.com/repos/typst/typst/releases/latest")
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(ToolchainError::Http)?
-        .json()
-        .map_err(ToolchainError::Http)?;
+        .and_then(reqwest::blocking::Response::json::<GithubRelease>);
+    let release = match release_result {
+        Ok(release) => release,
+        Err(error) => {
+            let Some(release) = pinned_release_from_env()? else {
+                return Err(ToolchainError::Http(error));
+            };
+            release
+        }
+    };
+    install_release(&client, managed_root, release)
+}
+
+fn install_release(
+    client: &Client,
+    managed_root: &Path,
+    release: GithubRelease,
+) -> Result<TypstToolchain, ToolchainError> {
     let version = release.tag_name.trim_start_matches('v').to_owned();
     let asset_name = platform_asset_name()?;
     let asset = release
@@ -131,9 +154,24 @@ pub fn install_latest(managed_root: &Path) -> Result<TypstToolchain, ToolchainEr
         });
     }
 
+    fs::create_dir_all(managed_root)?;
     let install_dir = managed_root.join(&version);
-    fs::create_dir_all(&install_dir)?;
-    let executable = extract_executable(&archive, &install_dir)?;
+    if install_dir.exists() {
+        return probe(
+            install_dir.join(executable_name()),
+            ToolchainSource::Managed,
+        );
+    }
+    let staging = managed_root.join(format!(".installing-{version}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let executable = match extract_executable(&archive, &staging, &asset.name) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
     let manifest = PinManifest {
         version: version.clone(),
         asset: asset.name,
@@ -141,18 +179,43 @@ pub fn install_latest(managed_root: &Path) -> Result<TypstToolchain, ToolchainEr
         source_url: asset.browser_download_url,
     };
     fs::write(
-        install_dir.join("pin-manifest.json"),
+        staging.join("pin-manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
+    fs::rename(&staging, &install_dir)?;
+    let executable = install_dir.join(
+        executable
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(executable_name())),
+    );
     probe(executable, ToolchainSource::Managed)
 }
 
 pub fn default_managed_root() -> PathBuf {
-    env::var_os("LOCALAPPDATA")
+    data_root().join("Typheme").join("toolchains")
+}
+
+pub fn data_root() -> PathBuf {
+    if cfg!(windows) {
+        return env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+    }
+    if cfg!(target_os = "macos") {
+        return home_dir()
+            .map(|home| home.join("Library").join("Application Support"))
+            .unwrap_or_else(env::temp_dir);
+    }
+    env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".local").join("share")))
         .unwrap_or_else(env::temp_dir)
-        .join("Typheme")
-        .join("toolchains")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
 }
 
 fn managed_candidates(root: &Path) -> Result<Vec<PathBuf>, ToolchainError> {
@@ -240,9 +303,13 @@ fn platform_asset_name() -> Result<&'static str, ToolchainError> {
     }
 }
 
-fn extract_executable(archive: &[u8], install_dir: &Path) -> Result<PathBuf, ToolchainError> {
-    if !cfg!(windows) {
-        return Err(ToolchainError::UnsupportedArchive);
+fn extract_executable(
+    archive: &[u8],
+    install_dir: &Path,
+    asset_name: &str,
+) -> Result<PathBuf, ToolchainError> {
+    if asset_name.ends_with(".tar.xz") {
+        return extract_tar_xz(archive, install_dir);
     }
     let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
     for index in 0..zip.len() {
@@ -260,6 +327,49 @@ fn extract_executable(archive: &[u8], install_dir: &Path) -> Result<PathBuf, Too
         return Ok(destination);
     }
     Err(ToolchainError::MissingExecutable)
+}
+
+fn extract_tar_xz(archive: &[u8], install_dir: &Path) -> Result<PathBuf, ToolchainError> {
+    let decoder = xz2::read::XzDecoder::new(Cursor::new(archive));
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?;
+        if path.file_name().and_then(|value| value.to_str()) != Some("typst") {
+            continue;
+        }
+        let destination = install_dir.join("typst");
+        entry.unpack(&destination)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&destination)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&destination, permissions)?;
+        }
+        return Ok(destination);
+    }
+    Err(ToolchainError::MissingExecutable)
+}
+
+fn pinned_release_from_env() -> Result<Option<GithubRelease>, ToolchainError> {
+    let Some(version) = env::var("TYPHEME_TYPST_VERSION").ok() else {
+        return Ok(None);
+    };
+    let Some(digest) = env::var("TYPHEME_TYPST_SHA256").ok() else {
+        return Err(ToolchainError::MissingPinnedChecksum);
+    };
+    let asset = platform_asset_name()?.to_owned();
+    Ok(Some(GithubRelease {
+        tag_name: version.clone(),
+        assets: vec![GithubAsset {
+            name: asset.clone(),
+            browser_download_url: format!(
+                "https://github.com/typst/typst/releases/download/v{version}/{asset}"
+            ),
+            digest: Some(format!("sha256:{digest}")),
+        }],
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,6 +409,10 @@ pub enum ToolchainError {
     UnsupportedPlatform(String, String),
     #[error("only ZIP managed installs are currently supported")]
     UnsupportedArchive,
+    #[error("GITHUB_TOKEN contains invalid header characters")]
+    InvalidToken,
+    #[error("TYPHEME_TYPST_VERSION requires TYPHEME_TYPST_SHA256")]
+    MissingPinnedChecksum,
     #[error("Typst archive did not contain its executable")]
     MissingExecutable,
     #[error("could not start Typst sidecar: {0}")]
@@ -316,6 +430,7 @@ pub enum ToolchainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn parses_typst_version() {
@@ -330,6 +445,34 @@ mod tests {
         fs::create_dir_all(root.join("0.15.1")).expect("new dir");
         let candidates = managed_candidates(&root).expect("candidates");
         assert!(candidates[0].starts_with(root.join("0.15.1")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extracts_typst_from_tar_xz() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let bytes = b"fake typst";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "typst-test/typst", &bytes[..])
+                .expect("append executable");
+            builder.finish().expect("finish tar");
+        }
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+        encoder.write_all(&tar_bytes).expect("compress");
+        let archive = encoder.finish().expect("finish xz");
+        let root = env::temp_dir().join(format!("typheme-tar-test-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("test root");
+        let executable = extract_executable(&archive, &root, "typst-test.tar.xz").expect("extract");
+        assert_eq!(
+            fs::read(executable).expect("read executable"),
+            b"fake typst"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

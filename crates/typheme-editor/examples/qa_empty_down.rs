@@ -1,12 +1,18 @@
-﻿fn main() {
+fn main() {
     use typheme_editor::{Affinity, Caret, LayoutEngine};
     let mut engine = LayoutEngine::new();
     let text = "שלום\n\nעולם\nabc\n\ndef";
     let doc = engine.shape(text, 400.0, 14.0);
     println!("lines={}", doc.lines.len());
     for (i, line) in doc.lines.iter().enumerate() {
-        println!("line{i}: start={} top={:.1} h={:.1} glyphs={} visual={:?}",
-            line.start_char, line.top, line.height, line.glyphs.len(), line.visual_plaintext());
+        println!(
+            "line{i}: start={} top={:.1} h={:.1} glyphs={} visual={:?}",
+            line.start_char,
+            line.top,
+            line.height,
+            line.glyphs.len(),
+            line.visual_plaintext()
+        );
     }
     let empty_off = {
         let chars: Vec<char> = text.chars().collect();
@@ -22,7 +28,10 @@
     println!("empty_off={empty_off}");
     let caret = Caret::new(empty_off, Affinity::After);
     let rect = doc.caret_rect(caret);
-    println!("caret_rect x={:.1} y={:.1} h={:.1}", rect.x, rect.y, rect.height);
+    println!(
+        "caret_rect x={:.1} y={:.1} h={:.1}",
+        rect.x, rect.y, rect.height
+    );
     let down = doc.move_vertical(caret, 1);
     let up = doc.move_vertical(caret, -1);
     println!("down offset={} up offset={}", down.offset, up.offset);

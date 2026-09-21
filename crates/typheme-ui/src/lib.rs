@@ -11,12 +11,10 @@ pub enum Message {
     Preview(preview_canvas::Message),
 }
 
-pub use chrome::{Chrome, Message as ChromeMessage, find_bar, view as chrome_view};
+pub use chrome::{Chrome, DrawerMode, Message as ChromeMessage, find_bar, view as chrome_view};
 pub use editor_canvas::{
     EDITOR_SCROLL_ID, EditorCanvas, Message as EditorMessage, scroll_offset_for_rect,
 };
-pub use preview_canvas::{
-    PREVIEW_SCROLL_ID, PreviewCanvas, Message as PreviewMessage,
-};
+pub use preview_canvas::{Message as PreviewMessage, PREVIEW_SCROLL_ID, PreviewCanvas};
 pub use theme::iced_theme;
 pub use tokens::{Mode, PANE_MIN, Palette};
