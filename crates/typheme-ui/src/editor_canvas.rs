@@ -7,7 +7,7 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path, Stroke};
 use iced::widget::scrollable::Viewport;
-use iced::widget::{Action, Canvas, Id, scrollable};
+use iced::widget::{Action, Canvas, Id, scrollable, sensor};
 use iced::{Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use typheme_editor::{
@@ -61,18 +61,35 @@ pub enum Message {
         offset_y: f32,
         viewport_h: f32,
     },
+    /// Scrollable viewport size, from layout rather than the first wheel event.
+    Viewport {
+        width: f32,
+        height: f32,
+    },
 }
 
 /// Stable id for editor `scrollable` — used by scroll-into-view tasks.
 pub const EDITOR_SCROLL_ID: &str = "typheme-editor-scroll";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
     focused: bool,
     dragging: bool,
     last_click_at: Option<Instant>,
     last_click_position: Option<Point>,
     click_count: u8,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            focused: true,
+            dragging: false,
+            last_click_at: None,
+            last_click_position: None,
+            click_count: 0,
+        }
+    }
 }
 
 pub struct EditorCanvas {
@@ -87,6 +104,8 @@ pub struct EditorCanvas {
     last_width: Cell<f32>,
     scroll_offset_y: Cell<f32>,
     viewport_height: Cell<f32>,
+    /// Column preserved while moving vertically, including across blank lines.
+    preferred_x: Cell<Option<f32>>,
     /// Reused across hit-test / caret / selection paints within a frame.
     shaped: RefCell<Option<CachedShape>>,
 }
@@ -109,9 +128,10 @@ impl EditorCanvas {
             font_size: FONT_SIZE_EDITOR,
             engine: RefCell::new(LayoutEngine::new()),
             cache: Cache::new(),
-            last_width: Cell::new(1.0),
+            last_width: Cell::new(640.0),
             scroll_offset_y: Cell::new(0.0),
             viewport_height: Cell::new(1.0),
+            preferred_x: Cell::new(None),
             shaped: RefCell::new(None),
         }
     }
@@ -148,6 +168,19 @@ impl EditorCanvas {
         }
     }
 
+    pub fn set_layout_viewport(&self, width: f32, height: f32) {
+        if width > 1.0 {
+            self.last_width.set(width);
+        }
+        if height > 1.0 {
+            self.viewport_height.set(height);
+        }
+    }
+
+    pub fn clear_sticky_x(&self) {
+        self.preferred_x.set(None);
+    }
+
     pub fn view(&self) -> Element<'_, AppMessage> {
         let content_h = self
             .content_height()
@@ -156,18 +189,26 @@ impl EditorCanvas {
         let canvas = Canvas::new(self)
             .width(Fill)
             .height(Length::Fixed(content_h));
-        scrollable(canvas)
-            .id(Id::new(EDITOR_SCROLL_ID))
-            .width(Fill)
-            .height(Fill)
-            .on_scroll(|viewport: Viewport| {
-                let offset = viewport.absolute_offset();
-                AppMessage::Editor(Message::Scrolled {
-                    offset_y: offset.y,
-                    viewport_h: viewport.bounds().height,
-                })
+        sensor(
+            scrollable(canvas)
+                .id(Id::new(EDITOR_SCROLL_ID))
+                .width(Fill)
+                .height(Fill)
+                .on_scroll(|viewport: Viewport| {
+                    let offset = viewport.absolute_offset();
+                    AppMessage::Editor(Message::Scrolled {
+                        offset_y: offset.y,
+                        viewport_h: viewport.bounds().height,
+                    })
+                }),
+        )
+        .on_resize(|size| {
+            AppMessage::Editor(Message::Viewport {
+                width: size.width,
+                height: size.height,
             })
-            .into()
+        })
+        .into()
     }
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
@@ -177,7 +218,12 @@ impl EditorCanvas {
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.move_vertical(caret, lines))
+        let x = match self.preferred_x.get() {
+            Some(x) => x,
+            None => self.with_shaped(width, |doc| doc.caret_rect(caret).x),
+        };
+        self.preferred_x.set(Some(x));
+        self.with_shaped(width, |doc| doc.move_vertical_at(caret, lines, x))
     }
 
     /// If the caret is outside the visible viewport, returns the absolute Y
@@ -200,13 +246,7 @@ impl EditorCanvas {
 
     fn content_height(&self) -> f32 {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| {
-            doc.lines
-                .last()
-                .map(|line| line.top + line.height)
-                .unwrap_or(doc.line_height)
-                .max(doc.line_height)
-        })
+        self.with_shaped(width, |doc| doc.content_height())
     }
 
     fn with_shaped<R>(&self, width: f32, f: impl FnOnce(&ShapedDoc) -> R) -> R {
@@ -322,35 +362,52 @@ impl EditorCanvas {
         let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
             diagnostics
                 .iter()
-                .flat_map(|diagnostic| {
-                    doc.selection_rects(Selection::new(
-                        diagnostic.range.start,
-                        diagnostic.range.end,
-                    ))
-                })
+                .flat_map(|diagnostic| doc.underline_rects(diagnostic.range.clone()))
                 .collect()
         });
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
-            let y = rect.y + rect.height - 1.0;
-            let mut x = rect.x;
-            while x < rect.x + rect.width {
-                let path = Path::new(|builder| {
-                    builder.move_to(Point::new(x, y));
-                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
-                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
-                });
-                frame.stroke(
-                    &path,
-                    Stroke::default()
-                        .with_width(1.0)
-                        .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
-                );
-                x += 4.0;
-            }
+            stroke_squiggle(&mut frame, &rect);
         }
         frame.into_geometry()
     }
+}
+
+fn stroke_squiggle(frame: &mut canvas::Frame, rect: &TextRect) {
+    let base = rect.y + rect.height - 1.2;
+    let end = rect.x + rect.width.max(4.0);
+    let path = Path::new(|builder| {
+        builder.move_to(Point::new(rect.x, base));
+        let mut x = rect.x;
+        let mut raised = true;
+        while x < end - 0.1 {
+            let next = (x + 2.0).min(end);
+            let y = if raised { base - 1.6 } else { base };
+            builder.line_to(Point::new(next, y));
+            x = next;
+            raised = !raised;
+        }
+    });
+    frame.stroke(
+        &path,
+        Stroke::default()
+            .with_width(1.0)
+            .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
+    );
+}
+
+/// Document point for both click and drag. The scrollable already translates
+/// the cursor into canvas space, so both gestures use the same origin.
+fn pointer_point(cursor: mouse::Cursor, bounds: Rectangle, allow_outside: bool) -> Option<Point> {
+    let raw = cursor.position_from(bounds.position())?;
+    let inside = raw.x >= 0.0 && raw.y >= 0.0 && raw.x <= bounds.width && raw.y <= bounds.height;
+    if !inside && !allow_outside {
+        return None;
+    }
+    Some(Point::new(
+        raw.x.clamp(0.0, bounds.width.max(0.0)),
+        raw.y.clamp(0.0, bounds.height.max(0.0)),
+    ))
 }
 
 /// Pure scroll-into-view math (unit-tested). Returns new absolute Y if a scroll is needed.
@@ -382,13 +439,14 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
 
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let Some(point) = cursor.position_in(bounds) else {
+                let Some(point) = pointer_point(cursor, bounds, false) else {
                     state.focused = false;
                     state.dragging = false;
                     return None;
                 };
                 state.focused = true;
                 state.dragging = true;
+                self.preferred_x.set(Some(point.x));
                 let now = Instant::now();
                 let repeated = state
                     .last_click_at
@@ -433,10 +491,11 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 Some(Action::capture())
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                let Some(point) = cursor.position_from(bounds.position()) else {
+                let Some(point) = pointer_point(cursor, bounds, true) else {
                     state.dragging = false;
                     return None;
                 };
+                self.preferred_x.set(Some(point.x));
                 publish(Message::MoveTo {
                     caret: self.hit_test(point, bounds.width),
                     extend: true,
@@ -570,7 +629,9 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        self.last_width.set(bounds.width);
+        if bounds.width > 1.0 {
+            self.last_width.set(bounds.width);
+        }
         let mut layers = Vec::with_capacity(3);
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
