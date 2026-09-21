@@ -1,9 +1,17 @@
 pub mod chrome;
 pub mod editor_canvas;
+pub mod preview_canvas;
 pub mod theme;
 pub mod tokens;
 
-pub use chrome::{view as chrome_view, Chrome, Message as ChromeMessage};
-pub use editor_canvas::EditorCanvas;
+#[derive(Debug, Clone)]
+pub enum Message {
+    Chrome(chrome::Message),
+    Editor(editor_canvas::Message),
+}
+
+pub use chrome::{Chrome, Message as ChromeMessage, find_bar, view as chrome_view};
+pub use editor_canvas::{EditorCanvas, Message as EditorMessage};
+pub use preview_canvas::PreviewCanvas;
 pub use theme::iced_theme;
-pub use tokens::{Mode, Palette, PANE_MIN};
+pub use tokens::{Mode, PANE_MIN, Palette};

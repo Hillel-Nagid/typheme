@@ -2,7 +2,8 @@ use std::path::Path;
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
 
-use crate::typst_isolate::{self, is_bidi_isolate};
+use crate::selection::{Affinity, Caret, Selection};
+use crate::typst_isolate::{self, IsolateKind, is_bidi_isolate};
 
 /// Owns the cosmic-text font db, a reusable shaping buffer, and a glyph cache.
 pub struct LayoutEngine {
@@ -21,6 +22,7 @@ pub struct ShapedDoc {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapedLine {
+    pub source_line: usize,
     pub top: f32,
     pub height: f32,
     pub rtl: bool,
@@ -36,6 +38,20 @@ pub struct ShapedGlyph {
     pub start_char: usize,
     pub end_char: usize,
     pub cluster: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualDirection {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +98,14 @@ impl LayoutEngine {
         let shaped = typst_isolate::with_ltr_isolates(text);
         self.buffer
             .set_text(&shaped, &attrs, Shaping::Advanced, None);
-        self.buffer
-            .shape_until_scroll(&mut self.font_system, false);
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut source_line_starts = vec![0usize];
+        for (char_i, ch) in text.chars().enumerate() {
+            if ch == '\n' {
+                source_line_starts.push(char_i + 1);
+            }
+        }
 
         let mut lines = Vec::new();
         for run in self.buffer.layout_runs() {
@@ -99,10 +121,12 @@ impl LayoutEngine {
                 if cluster.is_empty() {
                     continue;
                 }
-                let start_char = run.text[..glyph.start.min(run.text.len())]
-                    .chars()
-                    .filter(|ch| !is_bidi_isolate(*ch))
-                    .count();
+                let line_start = source_line_starts.get(run.line_i).copied().unwrap_or(0);
+                let start_char = line_start
+                    + run.text[..glyph.start.min(run.text.len())]
+                        .chars()
+                        .filter(|ch| !is_bidi_isolate(*ch))
+                        .count();
                 let end_char = start_char + cluster.chars().count();
                 glyphs.push(ShapedGlyph {
                     x: glyph.x,
@@ -115,6 +139,7 @@ impl LayoutEngine {
                 });
             }
             lines.push(ShapedLine {
+                source_line: run.line_i,
                 top: run.line_top,
                 height: run.line_height,
                 rtl: run.rtl,
@@ -149,6 +174,12 @@ impl LayoutEngine {
         let h = height.max(content_h).max(1.0).ceil() as u32;
         let mut pixels = vec![0u8; w as usize * h as usize * 4];
         let color = Color::rgba(color[0], color[1], color[2], color[3]);
+        let shaped = typst_isolate::with_ltr_isolates(text);
+        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
+        let spans = syntax_spans(&shaped, &default_attrs);
+        self.buffer
+            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
         self.buffer.draw(
             &mut self.font_system,
             &mut self.swash,
@@ -163,6 +194,62 @@ impl LayoutEngine {
             pixels,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyntaxKind {
+    Plain,
+    Math,
+    Raw,
+    Code,
+    Comment,
+    Link,
+}
+
+fn syntax_spans<'a>(
+    text: &'a str,
+    default_attrs: &Attrs<'static>,
+) -> Vec<(&'a str, Attrs<'static>)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut kinds = vec![SyntaxKind::Plain; text.len()];
+    for span in typst_isolate::ltr_spans(text) {
+        let kind = match span.kind {
+            IsolateKind::Math => SyntaxKind::Math,
+            IsolateKind::Raw => SyntaxKind::Raw,
+            IsolateKind::Comment => SyntaxKind::Comment,
+            IsolateKind::Url | IsolateKind::Label | IsolateKind::Ref => SyntaxKind::Link,
+            IsolateKind::Hash => SyntaxKind::Code,
+        };
+        for slot in &mut kinds[span.range] {
+            *slot = kind;
+        }
+    }
+
+    let attrs_for = |kind| {
+        default_attrs.clone().color(match kind {
+            SyntaxKind::Plain => default_attrs.color_opt.unwrap_or(Color::rgb(32, 32, 32)),
+            SyntaxKind::Math => Color::rgb(151, 88, 196),
+            SyntaxKind::Raw => Color::rgb(204, 112, 45),
+            SyntaxKind::Code => Color::rgb(30, 132, 138),
+            SyntaxKind::Comment => Color::rgb(116, 126, 132),
+            SyntaxKind::Link => Color::rgb(53, 115, 184),
+        })
+    };
+
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let mut current = kinds[0];
+    for (byte, _) in text.char_indices().skip(1) {
+        if kinds[byte] != current {
+            spans.push((&text[start..byte], attrs_for(current)));
+            start = byte;
+            current = kinds[byte];
+        }
+    }
+    spans.push((&text[start..], attrs_for(current)));
+    spans
 }
 
 impl Default for LayoutEngine {
@@ -287,6 +374,152 @@ impl ShapedDoc {
         self.lines.iter().flat_map(|line| line.glyphs.iter())
     }
 
+    pub fn hit_test(&self, x: f32, y: f32) -> Caret {
+        let Some(line) = self.closest_line(y) else {
+            return Caret::default();
+        };
+        let stops = line.caret_stops();
+        stops
+            .into_iter()
+            .min_by(|a, b| {
+                (a.x - x)
+                    .abs()
+                    .partial_cmp(&(b.x - x).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|stop| stop.caret)
+            .unwrap_or_else(|| Caret::new(0, Affinity::After))
+    }
+
+    pub fn caret_rect(&self, caret: Caret) -> TextRect {
+        let mut fallback = None;
+        for line in &self.lines {
+            for stop in line.caret_stops() {
+                if stop.caret.offset != caret.offset {
+                    continue;
+                }
+                let rect = TextRect {
+                    x: stop.x,
+                    y: line.top,
+                    width: 1.5,
+                    height: line.height,
+                };
+                if stop.caret.affinity == caret.affinity {
+                    return rect;
+                }
+                fallback = Some(rect);
+            }
+        }
+        fallback.unwrap_or(TextRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.5,
+            height: self.line_height,
+        })
+    }
+
+    pub fn selection_rects(&self, selection: Selection) -> Vec<TextRect> {
+        let range = selection.range();
+        if range.is_empty() {
+            return Vec::new();
+        }
+
+        let mut rects: Vec<TextRect> = Vec::new();
+        for line in &self.lines {
+            let mut selected: Vec<&ShapedGlyph> = line
+                .glyphs
+                .iter()
+                .filter(|glyph| {
+                    glyph.end_char > range.start && glyph.start_char < range.end && glyph.w > 0.0
+                })
+                .collect();
+            selected.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+
+            for glyph in selected {
+                if let Some(last) = rects.last_mut()
+                    && (last.y - line.top).abs() < 0.1
+                    && glyph.x <= last.x + last.width + 1.0
+                {
+                    last.width = (glyph.x + glyph.w - last.x).max(last.width);
+                } else {
+                    rects.push(TextRect {
+                        x: glyph.x,
+                        y: line.top,
+                        width: glyph.w.max(1.0),
+                        height: line.height,
+                    });
+                }
+            }
+        }
+        rects
+    }
+
+    pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
+        let mut lines: Vec<(f32, Vec<CaretStop>)> = self
+            .lines
+            .iter()
+            .map(|line| {
+                let mut stops = line.caret_stops();
+                stops.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+                stops.dedup_by(|a, b| (a.x - b.x).abs() < 0.1 && a.caret == b.caret);
+                (line.top, stops)
+            })
+            .collect();
+        lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let current = lines.iter().enumerate().find_map(|(line_i, (_, stops))| {
+            stops
+                .iter()
+                .position(|stop| stop.caret == caret)
+                .or_else(|| {
+                    stops
+                        .iter()
+                        .position(|stop| stop.caret.offset == caret.offset)
+                })
+                .map(|stop_i| (line_i, stop_i))
+        });
+        let Some((line_i, stop_i)) = current else {
+            return caret;
+        };
+
+        match direction {
+            VisualDirection::Left if stop_i > 0 => lines[line_i].1[stop_i - 1].caret,
+            VisualDirection::Right if stop_i + 1 < lines[line_i].1.len() => {
+                lines[line_i].1[stop_i + 1].caret
+            }
+            VisualDirection::Left if line_i > 0 => {
+                lines[line_i - 1].1.last().map_or(caret, |stop| stop.caret)
+            }
+            VisualDirection::Right if line_i + 1 < lines.len() => {
+                lines[line_i + 1].1.first().map_or(caret, |stop| stop.caret)
+            }
+            _ => caret,
+        }
+    }
+
+    pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
+        let current = self.caret_rect(caret);
+        let target_y = current.y + current.height / 2.0 + self.line_height * lines as f32;
+        self.hit_test(current.x, target_y)
+    }
+
+    fn closest_line(&self, y: f32) -> Option<&ShapedLine> {
+        self.lines.iter().min_by(|a, b| {
+            let distance = |line: &ShapedLine| {
+                if y < line.top {
+                    line.top - y
+                } else if y > line.top + line.height {
+                    y - (line.top + line.height)
+                } else {
+                    0.0
+                }
+            };
+            distance(a)
+                .partial_cmp(&distance(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    }
+
     pub fn debug_dump(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -306,12 +539,7 @@ impl ShapedDoc {
             for (gi, glyph) in line.glyphs.iter().enumerate() {
                 out.push_str(&format!(
                     "  [{gi:02}] x={:7.1} w={:6.1} lvl={} {:?} chars={}..{}\n",
-                    glyph.x,
-                    glyph.w,
-                    glyph.level,
-                    glyph.cluster,
-                    glyph.start_char,
-                    glyph.end_char
+                    glyph.x, glyph.w, glyph.level, glyph.cluster, glyph.start_char, glyph.end_char
                 ));
             }
         }
@@ -383,12 +611,25 @@ impl ShapedDoc {
 }
 
 impl ShapedLine {
+    fn caret_stops(&self) -> Vec<CaretStop> {
+        let mut stops = Vec::with_capacity(self.glyphs.len() * 2);
+        for glyph in &self.glyphs {
+            let rtl = glyph.level % 2 == 1;
+            stops.push(CaretStop {
+                x: if rtl { glyph.x + glyph.w } else { glyph.x },
+                caret: Caret::new(glyph.start_char, Affinity::After),
+            });
+            stops.push(CaretStop {
+                x: if rtl { glyph.x } else { glyph.x + glyph.w },
+                caret: Caret::new(glyph.end_char, Affinity::Before),
+            });
+        }
+        stops
+    }
+
     pub fn visual_plaintext(&self) -> String {
         let mut glyphs: Vec<&ShapedGlyph> = self.glyphs.iter().collect();
-        glyphs.sort_by(|a, b| {
-            a.x.partial_cmp(&b.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        glyphs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         glyphs.into_iter().map(|g| g.cluster.as_str()).collect()
     }
 
@@ -421,6 +662,12 @@ impl ShapedLine {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CaretStop {
+    x: f32,
+    caret: Caret,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,10 +696,7 @@ mod tests {
         let doc = shape_sample();
         let dump = doc.debug_dump();
         let problems = doc.problems();
-        assert!(
-            problems.is_empty(),
-            "layout problems: {problems:?}\n{dump}"
-        );
+        assert!(problems.is_empty(), "layout problems: {problems:?}\n{dump}");
 
         let joined: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
         assert!(
@@ -467,10 +711,7 @@ mod tests {
             joined.contains("compiler"),
             "English must read LTR on screen, not reversed\n{dump}"
         );
-        assert!(
-            !joined.contains("relipmoc"),
-            "English was reversed\n{dump}"
-        );
+        assert!(!joined.contains("relipmoc"), "English was reversed\n{dump}");
     }
 
     #[test]
@@ -480,10 +721,7 @@ mod tests {
         let line = doc
             .lines
             .iter()
-            .find(|line| {
-                line.visual_plaintext().contains("a")
-                    && line.contains_cluster_char('ה')
-            })
+            .find(|line| line.visual_plaintext().contains("a") && line.contains_cluster_char('ה'))
             .expect("hebrew+math line");
         let math = line
             .glyphs
@@ -516,9 +754,7 @@ mod tests {
             ink > 80,
             "Hebrew should rasterize real glyphs, got {ink} ink pixels"
         );
-        let (min_x, _, max_x, _) = pixmap
-            .ink_bounds(24)
-            .expect("Hebrew ink bounds");
+        let (min_x, _, max_x, _) = pixmap.ink_bounds(24).expect("Hebrew ink bounds");
         let center = (min_x + max_x) / 2;
         assert!(
             center > pixmap.width / 2,
@@ -607,10 +843,151 @@ mod tests {
             joined.contains("$a^2 + b^2 = c^2$") || joined.contains("$a^2+b^2=c^2$"),
             "sample math dollars split\n{dump}"
         );
-        assert!(
-            joined.contains("$x<2$"),
-            "sample $x<2$ collapsed\n{dump}"
-        );
+        assert!(joined.contains("$x<2$"), "sample $x<2$ collapsed\n{dump}");
         assert!(!joined.contains("x<2$$"), "sample still has x<2$$\n{dump}");
+    }
+
+    #[test]
+    fn hit_test_round_trips_mixed_script_caret() {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape("עברית hello עברית", WIDTH, 14.0);
+        let target = doc
+            .paint_glyphs()
+            .find(|glyph| glyph.cluster == "h")
+            .expect("latin glyph");
+        let expected = Caret::new(target.start_char, Affinity::After);
+        let rect = doc.caret_rect(expected);
+        assert_eq!(
+            doc.hit_test(rect.x, rect.y + rect.height / 2.0).offset,
+            expected.offset
+        );
+    }
+
+    #[test]
+    fn second_line_offsets_are_document_relative() {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape("first\nשלום", WIDTH, 14.0);
+        let shin = doc
+            .paint_glyphs()
+            .find(|glyph| glyph.cluster.contains('ש'))
+            .expect("second-line Hebrew glyph");
+        assert_eq!(shin.start_char, 6);
+    }
+
+    #[test]
+    fn mixed_selection_produces_visual_rectangles() {
+        let mut engine = LayoutEngine::new();
+        let text = "אבג hello דהו";
+        let doc = engine.shape(text, WIDTH, 14.0);
+        let multi = (0..text.chars().count()).find_map(|start| {
+            (start + 1..=text.chars().count()).find_map(|end| {
+                let rects = doc.selection_rects(Selection::new(start, end));
+                (rects.len() >= 2).then_some(rects)
+            })
+        });
+        let rects = multi.expect("mixed BiDi line should have a disjoint visual selection");
+        assert!(
+            rects
+                .iter()
+                .all(|rect| rect.width > 0.0 && rect.height > 0.0),
+            "{rects:?}"
+        );
+    }
+
+    #[test]
+    fn visual_caret_walk_is_monotonic_across_bidi_and_math() {
+        let text = "עברית hello $x<2$ ועוד";
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape(text, WIDTH, 14.0);
+        let line = doc.lines.first().expect("layout line");
+        let mut caret = doc.hit_test(-100.0, line.top + line.height / 2.0);
+        let mut previous_x = doc.caret_rect(caret).x;
+        let mut visited = vec![caret];
+
+        for _ in 0..doc.paint_glyphs().count() * 3 {
+            let next = doc.move_visual(caret, VisualDirection::Right);
+            if next == caret {
+                break;
+            }
+            let x = doc.caret_rect(next).x;
+            assert!(
+                x + 0.1 >= previous_x,
+                "visual Right moved backwards: {previous_x} -> {x}\n{}",
+                doc.debug_dump()
+            );
+            assert!(
+                next.offset <= text.chars().count(),
+                "caret escaped source text"
+            );
+            assert!(!visited.contains(&next), "visual caret entered a cycle");
+            visited.push(next);
+            previous_x = x;
+            caret = next;
+        }
+
+        assert!(
+            visited.len() > text.chars().count() / 2,
+            "caret walk skipped most visual stops: {visited:?}"
+        );
+    }
+
+    #[test]
+    fn production_bidi_corpus_passes_ninety_percent() {
+        let cases = [
+            "שלום hello עולם",
+            "שלום, hello!",
+            "(שלום) hello",
+            "\"שלום\" hello",
+            "שלום — hello — עולם",
+            "שלום 123 hello",
+            "שלום hello@example.com",
+            "שלום https://example.com/path",
+            "שלום $x + 1$ סוף",
+            "שלום $a^2 + b^2 = c^2$ סוף",
+            "שלום `code()` סוף",
+            "שלום ```let x = 1``` סוף",
+            "שלום #strong[hello] סוף",
+            "שלום @reference סוף",
+            "שלום <label-name> סוף",
+            "שלום // comment in English",
+            "שלום /* block comment */ סוף",
+            "אבג hello (world) דהו",
+            "שורה ארוכה עם English words that should wrap without reversing anything at all",
+            "שלום LTR_Identifier_42 סוף",
+            "שלום [hello?] כן!",
+            "עברית + English + $x<2$",
+        ];
+        let mut engine = LayoutEngine::new();
+        let passed = cases
+            .iter()
+            .filter(|text| {
+                let doc = engine.shape(text, 360.0, 14.0);
+                let visual: String = doc.lines.iter().map(ShapedLine::visual_plaintext).collect();
+                let ascii_words = text
+                    .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .filter(|word| word.len() >= 2);
+                doc.problems().is_empty()
+                    && ascii_words.into_iter().all(|word| visual.contains(word))
+            })
+            .count();
+        assert!(
+            passed * 10 >= cases.len() * 9,
+            "BiDi corpus pass rate was {passed}/{}",
+            cases.len()
+        );
+    }
+
+    #[test]
+    fn typst_syntax_spans_receive_distinct_colors() {
+        let text = "שלום $x + 1$ `raw` #strong[hello] // comment";
+        let attrs = Attrs::new()
+            .family(Family::Monospace)
+            .color(Color::rgb(20, 20, 20));
+        let spans = syntax_spans(text, &attrs);
+        let colors: std::collections::HashSet<_> = spans
+            .iter()
+            .filter_map(|(_, attrs)| attrs.color_opt)
+            .collect();
+        assert!(colors.len() >= 4, "syntax palette collapsed: {spans:?}");
     }
 }

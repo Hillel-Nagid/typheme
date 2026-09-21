@@ -1,67 +1,122 @@
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, mouse_area, row, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
 
 use typheme_preview::FollowMode;
 
+use crate::Message as AppMessage;
 use crate::tokens::{
-    Palette, FONT_SIZE_UI, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
+    FONT_SIZE_UI, Palette, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
     SIZE_TABSTRIP, SIZE_TOPBAR, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET, SPLIT_EDITOR,
     SPLIT_PREVIEW,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Message {
+    NewDocument,
+    OpenDocument,
+    SaveDocument,
+    DragWindow,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
     TogglePreview,
     ToggleFrozen,
+    ExportPdf,
+    SelectTab(usize),
+    FindChanged(String),
+    ReplaceChanged(String),
+    FindNext,
+    ReplaceCurrent,
+    CloseFind,
 }
 
-pub struct Chrome<'a> {
+pub struct Chrome {
     pub palette: Palette,
-    pub tab_label: &'a str,
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
     pub preview_visible: bool,
     pub follow: FollowMode,
     pub page: u32,
     pub page_count: u32,
+    pub status: String,
 }
 
-pub fn view<'a>(chrome: Chrome<'a>, editor: Element<'a, Message>) -> Element<'a, Message> {
+pub fn view<'a>(
+    chrome: Chrome,
+    editor: Element<'a, AppMessage>,
+    preview: Element<'a, AppMessage>,
+    find: Option<Element<'a, AppMessage>>,
+) -> Element<'a, AppMessage> {
     let p = chrome.palette;
 
-    let body: Element<'_, Message> = if chrome.preview_visible {
+    let body: Element<'_, AppMessage> = if chrome.preview_visible {
         row![
             editor_pane(editor, p).width(Length::FillPortion(SPLIT_EDITOR)),
             hairline(p),
-            preview_pane(&chrome).width(Length::FillPortion(SPLIT_PREVIEW)),
+            preview_pane(&chrome, preview).width(Length::FillPortion(SPLIT_PREVIEW)),
         ]
         .height(Fill)
         .into()
     } else {
-        row![editor_pane(editor, p).width(Fill)]
-            .height(Fill)
-            .into()
+        row![editor_pane(editor, p).width(Fill)].height(Fill).into()
     };
 
-    container(
-        column![
-            title_bar(&chrome),
-            tab_strip(&chrome),
+    let mut layout = column![title_bar(&chrome), tab_strip(&chrome)];
+    if let Some(find) = find {
+        layout = layout.push(find);
+    }
+    layout = layout
+        .push(
             container(body)
                 .padding(SPACE_WINDOW_INSET)
                 .width(Fill)
                 .height(Fill)
                 .style(move |_| fill(p.desk)),
-            status_line(&chrome),
-        ]
+        )
+        .push(status_line(&chrome));
+
+    container(layout.width(Fill).height(Fill))
         .width(Fill)
-        .height(Fill),
+        .height(Fill)
+        .style(move |_| fill(p.desk))
+        .into()
+}
+
+pub fn find_bar<'a>(
+    query: &'a str,
+    replacement: &'a str,
+    current: usize,
+    matches: usize,
+    p: Palette,
+) -> Element<'a, AppMessage> {
+    let count = if matches == 0 {
+        "No matches".to_owned()
+    } else {
+        format!("{}/{}", current + 1, matches)
+    };
+    container(
+        row![
+            text_input("Find", query)
+                .on_input(|value| AppMessage::Chrome(Message::FindChanged(value)))
+                .padding([5, 8]),
+            text(count).size(FONT_SIZE_UI).color(p.text_secondary),
+            ghost_button("Next", Message::FindNext, p),
+            text_input("Replace", replacement)
+                .on_input(|value| AppMessage::Chrome(Message::ReplaceChanged(value)))
+                .padding([5, 8]),
+            ghost_button("Replace", Message::ReplaceCurrent, p),
+            ghost_button("×", Message::CloseFind, p),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8)
+        .padding([4, 16]),
     )
     .width(Fill)
-    .height(Fill)
-    .style(move |_| fill(p.desk))
+    .style(move |_| fill(p.desk_elevated))
     .into()
 }
 
-fn title_bar<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
+fn title_bar(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
     let preview_label = if chrome.preview_visible {
         "Preview"
@@ -71,11 +126,21 @@ fn title_bar<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
 
     container(
         row![
-            text("Typheme")
-                .size(FONT_SIZE_UI)
-                .color(p.text_primary),
-            space::horizontal(),
+            mouse_area(
+                container(text("Typheme").size(FONT_SIZE_UI).color(p.text_primary))
+                    .width(Fill)
+                    .height(SIZE_TOPBAR)
+                    .align_y(Alignment::Center),
+            )
+            .on_press(AppMessage::Chrome(Message::DragWindow)),
+            ghost_button("New", Message::NewDocument, p),
+            ghost_button("Open", Message::OpenDocument, p),
+            ghost_button("Save", Message::SaveDocument, p),
+            ghost_button("Export PDF", Message::ExportPdf, p),
             ghost_button(preview_label, Message::TogglePreview, p),
+            ghost_button("—", Message::MinimizeWindow, p),
+            ghost_button("□", Message::ToggleMaximizeWindow, p),
+            ghost_button("×", Message::CloseWindow, p),
         ]
         .align_y(Alignment::Center)
         .spacing(12)
@@ -87,25 +152,51 @@ fn title_bar<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
     .into()
 }
 
-fn tab_strip<'a>(chrome: &Chrome<'a>) -> Element<'a, Message> {
+fn tab_strip(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
+    let tabs = chrome
+        .tabs
+        .iter()
+        .enumerate()
+        .fold(row![], |tabs, (index, label)| {
+            let active = index == chrome.active_tab;
+            tabs.push(
+                button(
+                    column![
+                        text(label.clone()).size(FONT_SIZE_UI).color(if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        }),
+                        container(space::horizontal())
+                            .width(72)
+                            .height(2)
+                            .style(move |_| fill(if active { p.accent } else { p.desk_elevated })),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::Start),
+                )
+                .on_press(AppMessage::Chrome(Message::SelectTab(index)))
+                .padding([4, 10])
+                .style(move |_, status| {
+                    let background = if matches!(status, button::Status::Hovered) {
+                        p.paper_editor
+                    } else {
+                        p.desk_elevated
+                    };
+                    button::Style {
+                        background: Some(Background::Color(background)),
+                        text_color: p.text_primary,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                }),
+            )
+        });
     container(
-        row![
-            column![
-                text(chrome.tab_label)
-                    .size(FONT_SIZE_UI)
-                    .color(p.text_primary),
-                container(space::horizontal())
-                    .width(72)
-                    .height(2)
-                    .style(move |_| fill(p.accent)),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Start),
-            space::horizontal(),
-        ]
-        .align_y(Alignment::End)
-        .padding([0, 16]),
+        row![tabs, space::horizontal()]
+            .align_y(Alignment::End)
+            .padding([0, 16]),
     )
     .width(Fill)
     .height(SIZE_TABSTRIP)
@@ -113,7 +204,10 @@ fn tab_strip<'a>(chrome: &Chrome<'a>) -> Element<'a, Message> {
     .into()
 }
 
-fn editor_pane(editor: Element<'_, Message>, p: Palette) -> container::Container<'_, Message> {
+fn editor_pane(
+    editor: Element<'_, AppMessage>,
+    p: Palette,
+) -> container::Container<'_, AppMessage> {
     container(editor)
         .padding(SPACE_EDITOR_PADDING)
         .width(Fill)
@@ -121,20 +215,19 @@ fn editor_pane(editor: Element<'_, Message>, p: Palette) -> container::Container
         .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE))
 }
 
-fn preview_pane<'a>(chrome: &Chrome<'_>) -> container::Container<'a, Message> {
+fn preview_pane<'a>(
+    chrome: &Chrome,
+    preview: Element<'a, AppMessage>,
+) -> container::Container<'a, AppMessage> {
     let p = chrome.palette;
     container(
         column![
             preview_header(chrome),
-            container(
-                text("Preview pages land in M0.2")
-                    .size(FONT_SIZE_UI)
-                    .color(p.text_faint),
-            )
-            .padding(SPACE_EDITOR_PADDING)
-            .width(Fill)
-            .height(Fill)
-            .style(move |_| paper(p.paper_preview, p.hairline, RADIUS_PAGE)),
+            container(preview)
+                .padding(SPACE_EDITOR_PADDING)
+                .width(Fill)
+                .height(Fill)
+                .style(move |_| paper(p.paper_preview, p.hairline, RADIUS_PAGE)),
         ]
         .spacing(8),
     )
@@ -142,7 +235,7 @@ fn preview_pane<'a>(chrome: &Chrome<'_>) -> container::Container<'a, Message> {
     .height(Fill)
 }
 
-fn preview_header<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
+fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
     let pill = match chrome.follow {
         FollowMode::Live => pill("Live", p.accent, p.accent_on, Message::ToggleFrozen),
@@ -165,17 +258,15 @@ fn preview_header<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
     .into()
 }
 
-fn status_line<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
+fn status_line(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
     container(
         row![
-            text("— · — · 0 errors · Typst —")
+            text(chrome.status.clone())
                 .size(FONT_SIZE_UI)
                 .color(p.text_secondary),
             space::horizontal(),
-            text("LF")
-                .size(FONT_SIZE_UI)
-                .color(p.text_mute),
+            text("LF").size(FONT_SIZE_UI).color(p.text_mute),
         ]
         .align_y(Alignment::Center)
         .padding([0, 16]),
@@ -186,9 +277,9 @@ fn status_line<'a>(chrome: &Chrome<'_>) -> Element<'a, Message> {
     .into()
 }
 
-fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
+fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a, AppMessage> {
     button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
-        .on_press(message)
+        .on_press(AppMessage::Chrome(message))
         .padding([4, 10])
         .style(move |_, _| button::Style {
             background: None,
@@ -204,9 +295,9 @@ fn pill<'a>(
     background: Color,
     fg: Color,
     message: Message,
-) -> Element<'a, Message> {
+) -> Element<'a, AppMessage> {
     button(text(label).size(FONT_SIZE_UI).color(fg))
-        .on_press(message)
+        .on_press(AppMessage::Chrome(message))
         .padding([3, 10])
         .style(move |_, _| button::Style {
             background: Some(Background::Color(background)),
@@ -221,7 +312,7 @@ fn pill<'a>(
         .into()
 }
 
-fn hairline<'a>(p: Palette) -> container::Container<'a, Message> {
+fn hairline<'a>(p: Palette) -> container::Container<'a, AppMessage> {
     container(space::vertical())
         .width(1)
         .height(Fill)

@@ -42,6 +42,10 @@ impl Buffer {
         self.dirty = false;
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn as_text(&self) -> String {
         self.rope.to_string()
     }

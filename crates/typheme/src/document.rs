@@ -1,0 +1,278 @@
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use typheme_editor::Session;
+use typheme_preview::PreviewState;
+
+static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub path: Option<PathBuf>,
+    pub session: Session,
+    pub preview: PreviewState,
+    pub draft_id: String,
+    pub find: FindState,
+}
+
+impl Document {
+    pub fn untitled() -> Self {
+        Self {
+            path: None,
+            session: Session::new(),
+            preview: PreviewState::new(),
+            draft_id: new_draft_id(),
+            find: FindState::default(),
+        }
+    }
+
+    pub fn from_text(text: impl AsRef<str>, path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            session: Session::from_text(text),
+            preview: PreviewState::new(),
+            draft_id: new_draft_id(),
+            find: FindState::default(),
+        }
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(Self::from_text(text, Some(path.to_path_buf())))
+    }
+
+    pub fn title(&self) -> String {
+        let title = self
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled.typ");
+        if self.session.buffer().is_dirty() {
+            format!("{title} •")
+        } else {
+            title.to_owned()
+        }
+    }
+
+    pub fn saved(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.session.mark_clean();
+        let _ = self.remove_draft();
+    }
+
+    pub fn update_find(&mut self, query: String) {
+        self.find.query = query;
+        self.find.matches = find_char_ranges(&self.session.buffer().as_text(), &self.find.query);
+        self.find.current = self
+            .find
+            .current
+            .min(self.find.matches.len().saturating_sub(1));
+    }
+
+    pub fn next_match(&mut self) -> Option<Range<usize>> {
+        if self.find.matches.is_empty() {
+            return None;
+        }
+        self.find.current = (self.find.current + 1) % self.find.matches.len();
+        Some(self.find.matches[self.find.current].clone())
+    }
+
+    pub fn replace_current(&mut self, replacement: &str) -> bool {
+        let Some(range) = self.find.matches.get(self.find.current).cloned() else {
+            return false;
+        };
+        self.session.move_to(range.start, false);
+        self.session.move_to(range.end, true);
+        self.session.insert(replacement);
+        let query = self.find.query.clone();
+        self.update_find(query);
+        true
+    }
+
+    pub fn draft_payload(&self) -> DraftPayload {
+        DraftPayload {
+            id: self.draft_id.clone(),
+            path: self.path.clone(),
+            text: self.session.buffer().as_text(),
+        }
+    }
+
+    pub fn recover_drafts() -> io::Result<Vec<Self>> {
+        let root = draft_root();
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut documents = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_slice::<DraftPayload>(&bytes) else {
+                continue;
+            };
+            let mut document = Self::from_text(payload.text, payload.path);
+            document.draft_id = payload.id;
+            document.session.mark_dirty();
+            documents.push(document);
+        }
+        Ok(documents)
+    }
+
+    pub fn remove_draft(&self) -> io::Result<()> {
+        let path = draft_root().join(format!("{}.json", self.draft_id));
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FindState {
+    pub open: bool,
+    pub query: String,
+    pub replacement: String,
+    pub matches: Vec<Range<usize>>,
+    pub current: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftPayload {
+    pub id: String,
+    pub path: Option<PathBuf>,
+    pub text: String,
+}
+
+impl DraftPayload {
+    pub fn write(self) -> io::Result<()> {
+        let root = draft_root();
+        std::fs::create_dir_all(&root)?;
+        let path = root.join(format!("{}.json", self.id));
+        let temp = path.with_extension("json-saving");
+        let bytes = serde_json::to_vec(&self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        std::fs::write(&temp, bytes)?;
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::rename(temp, path)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SavePayload {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+impl SavePayload {
+    pub fn write(self) -> io::Result<PathBuf> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = self.path.with_extension("typheme-saving");
+        let backup = self.path.with_extension("typheme-backup");
+        std::fs::write(&temp, self.text.as_bytes())?;
+        if self.path.exists() {
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&self.path, &backup)?;
+        }
+        if let Err(error) = std::fs::rename(&temp, &self.path) {
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, &self.path);
+            }
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        let _ = std::fs::remove_file(backup);
+        Ok(self.path)
+    }
+}
+
+fn find_char_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    text.match_indices(query)
+        .map(|(byte, matched)| {
+            let start = text[..byte].chars().count();
+            start..start + matched.chars().count()
+        })
+        .collect()
+}
+
+fn new_draft_id() -> String {
+    let sequence = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{nanos:x}-{sequence:x}")
+}
+
+fn draft_root() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Typheme")
+        .join("drafts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_document_round_trips_atomically() {
+        let path =
+            std::env::temp_dir().join(format!("typheme-document-test-{}.typ", std::process::id()));
+        let mut document = Document::from_text("שלום hello", None);
+        document.session.insert("!");
+        let saved = SavePayload {
+            path: path.clone(),
+            text: document.session.buffer().as_text(),
+        }
+        .write()
+        .expect("save document");
+        document.saved(saved);
+        let reopened = Document::open(&path).expect("open document");
+        assert_eq!(reopened.session.buffer().as_text(), "!שלום hello");
+        assert!(!document.session.buffer().is_dirty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn find_and_replace_use_character_offsets() {
+        let mut document = Document::from_text("שלום hello שלום", None);
+        document.update_find("שלום".into());
+        assert_eq!(document.find.matches, vec![0..4, 11..15]);
+        assert!(document.replace_current("עברית"));
+        assert_eq!(document.session.buffer().as_text(), "עברית hello שלום");
+    }
+
+    #[test]
+    fn autosave_draft_recovers_and_cleans_up() {
+        let mut document = Document::from_text("טיוטה draft", None);
+        document.session.mark_dirty();
+        let id = document.draft_id.clone();
+        document.draft_payload().write().expect("write draft");
+        let recovered = Document::recover_drafts()
+            .expect("recover drafts")
+            .into_iter()
+            .find(|candidate| candidate.draft_id == id)
+            .expect("saved draft");
+        assert_eq!(recovered.session.buffer().as_text(), "טיוטה draft");
+        assert!(recovered.session.buffer().is_dirty());
+        document.remove_draft().expect("remove draft");
+    }
+}

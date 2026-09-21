@@ -24,8 +24,10 @@ pub fn iced_theme(mode: Mode) -> Theme {
 }
 
 pub fn prefers_dark(theme: &Theme) -> bool {
-    matches!(theme, Theme::Dark | Theme::Dracula | Theme::Nord | Theme::TokyoNight)
-        || is_custom_dark(theme)
+    matches!(
+        theme,
+        Theme::Dark | Theme::Dracula | Theme::Nord | Theme::TokyoNight
+    ) || is_custom_dark(theme)
 }
 
 fn is_custom_dark(theme: &Theme) -> bool {

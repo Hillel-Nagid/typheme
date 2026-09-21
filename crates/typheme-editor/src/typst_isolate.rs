@@ -199,7 +199,9 @@ fn scan_hash(text: &str, start: usize) -> Option<IsolateSpan> {
 fn attach_hash_suffix(bytes: &[u8], mut i: usize) -> usize {
     loop {
         let next = skip_spaces(bytes, i);
-        if next < bytes.len() && bytes[next] == b'.' && bytes.get(next + 1).is_some_and(|c| is_ident_start(*c))
+        if next < bytes.len()
+            && bytes[next] == b'.'
+            && bytes.get(next + 1).is_some_and(|c| is_ident_start(*c))
         {
             i = scan_ident(bytes, next + 1);
             continue;

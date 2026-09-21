@@ -8,3 +8,4 @@ rust-version.workspace = true
 description = "Katvan-class pixmap preview surface and Frozen viewport lock."
 
 [dependencies]
+typheme-typst.workspace = true

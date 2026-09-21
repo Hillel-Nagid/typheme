@@ -10,11 +10,7 @@ pub enum Mode {
 
 impl Mode {
     pub fn from_prefers_dark(dark: bool) -> Self {
-        if dark {
-            Self::Dark
-        } else {
-            Self::Light
-        }
+        if dark { Self::Dark } else { Self::Light }
     }
 }
 
