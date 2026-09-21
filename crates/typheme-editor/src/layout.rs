@@ -91,15 +91,23 @@ impl LayoutEngine {
         }
     }
 
-    pub fn shape(&mut self, text: &str, width: f32, font_size: f32) -> ShapedDoc {
+    /// Shape `text` the same way [`Self::rasterize`] paints it, so scroll height
+    /// and hit testing use the lines that are actually on screen.
+    fn relayout(&mut self, text: &str, width: f32, font_size: f32, color: Color) {
         let metrics = Metrics::relative(font_size.max(1.0), 1.4);
         self.buffer.set_metrics(metrics);
         self.buffer.set_size(Some(width.max(1.0)), None);
-        let attrs = Attrs::new().family(Family::Monospace);
         let shaped = typst_isolate::with_ltr_isolates(text);
+        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
+        let spans = syntax_spans(&shaped, &default_attrs);
         self.buffer
-            .set_text(&shaped, &attrs, Shaping::Advanced, None);
+            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.font_system, false);
+    }
+
+    pub fn shape(&mut self, text: &str, width: f32, font_size: f32) -> ShapedDoc {
+        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        self.relayout(text, width, font_size, Color::rgb(0, 0, 0));
 
         let mut source_line_starts = vec![0usize];
         for (char_i, ch) in text.chars().enumerate() {
@@ -170,15 +178,8 @@ impl LayoutEngine {
         color: [u8; 4],
     ) -> RasterPixmap {
         let metrics = Metrics::relative(font_size.max(1.0), 1.4);
-        self.buffer.set_metrics(metrics);
-        self.buffer.set_size(Some(width.max(1.0)), None);
         let color = Color::rgba(color[0], color[1], color[2], color[3]);
-        let shaped = typst_isolate::with_ltr_isolates(text);
-        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
-        let spans = syntax_spans(&shaped, &default_attrs);
-        self.buffer
-            .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        self.relayout(text, width, font_size, color);
 
         let content_h = self
             .buffer
@@ -379,6 +380,21 @@ impl ShapedDoc {
             .any(|glyph| glyph.level % 2 == 0 && !glyph.cluster.trim().is_empty())
     }
 
+    /// Distance from the top of the first line to the bottom of the last one.
+    pub fn content_height(&self) -> f32 {
+        let top = self
+            .lines
+            .first()
+            .map(|line| line.top.min(0.0))
+            .unwrap_or(0.0);
+        let bottom = self
+            .lines
+            .last()
+            .map(|line| line.top + line.height)
+            .unwrap_or(self.line_height);
+        (bottom - top).max(self.line_height)
+    }
+
     pub fn paint_glyphs(&self) -> impl Iterator<Item = &ShapedGlyph> {
         self.lines.iter().flat_map(|line| line.glyphs.iter())
     }
@@ -419,12 +435,38 @@ impl ShapedDoc {
                 fallback = Some(rect);
             }
         }
-        fallback.unwrap_or(TextRect {
+        if let Some(rect) = fallback {
+            return rect;
+        }
+        // Document end sits one past the last glyph when the source ends in a
+        // newline that cosmic-text does not turn into its own caret stop.
+        // Leaving that caret at y=0 kept Ctrl+End and select-all from scrolling.
+        let line = self
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.start_char <= caret.offset)
+            .or_else(|| self.lines.last());
+        if let Some(line) = line {
+            let stops = line.caret_stops();
+            if let Some(stop) = stops
+                .iter()
+                .min_by_key(|stop| (stop.caret.offset.abs_diff(caret.offset), stop.x.to_bits()))
+            {
+                return TextRect {
+                    x: stop.x,
+                    y: line.top,
+                    width: 1.5,
+                    height: line.height,
+                };
+            }
+        }
+        TextRect {
             x: 0.0,
             y: 0.0,
             width: 1.5,
             height: self.line_height,
-        })
+        }
     }
 
     pub fn selection_rects(&self, selection: Selection) -> Vec<TextRect> {
@@ -448,6 +490,66 @@ impl ShapedDoc {
                 if let Some(last) = rects.last_mut()
                     && (last.y - line.top).abs() < 0.1
                     && glyph.x <= last.x + last.width + 1.0
+                {
+                    last.width = (glyph.x + glyph.w - last.x).max(last.width);
+                } else {
+                    rects.push(TextRect {
+                        x: glyph.x,
+                        y: line.top,
+                        width: glyph.w.max(1.0),
+                        height: line.height,
+                    });
+                }
+            }
+        }
+        rects
+    }
+
+    /// Underlines for a diagnostic range. Blank and whitespace-only lines get a
+    /// short mark; adjacent glyphs merge, but a gap between BiDi runs does not
+    /// become one bar across the line.
+    pub fn underline_rects(&self, range: std::ops::Range<usize>) -> Vec<TextRect> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let line_end = self
+                .lines
+                .get(index + 1)
+                .map(|next| next.start_char)
+                .unwrap_or(usize::MAX);
+            if line_end <= range.start || line.start_char >= range.end {
+                continue;
+            }
+            let mut glyphs: Vec<&ShapedGlyph> = line
+                .glyphs
+                .iter()
+                .filter(|glyph| {
+                    glyph.w > 0.0 && glyph.end_char > range.start && glyph.start_char < range.end
+                })
+                .collect();
+            if glyphs.is_empty() {
+                let mark_w = 14.0_f32.min(self.width.max(14.0));
+                let x = if line.rtl {
+                    (self.width - mark_w).max(0.0)
+                } else {
+                    0.0
+                };
+                rects.push(TextRect {
+                    x,
+                    y: line.top,
+                    width: mark_w,
+                    height: line.height,
+                });
+                continue;
+            }
+            glyphs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+            for glyph in glyphs {
+                if let Some(last) = rects.last_mut()
+                    && (last.y - line.top).abs() < 0.1
+                    && glyph.x <= last.x + last.width + 3.0
+                    && glyph.x + 0.5 >= last.x
                 {
                     last.width = (glyph.x + glyph.w - last.x).max(last.width);
                 } else {
@@ -507,9 +609,50 @@ impl ShapedDoc {
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
+        let x = self.caret_rect(caret).x;
+        self.move_vertical_at(caret, lines, x)
+    }
+
+    /// Move `lines` visual rows and hit-test at `x`, so a blank line does not
+    /// forget the column the caret came from.
+    pub fn move_vertical_at(&self, caret: Caret, lines: i32, x: f32) -> Caret {
+        if self.lines.is_empty() {
+            return Caret::default();
+        }
         let current = self.caret_rect(caret);
-        let target_y = current.y + current.height / 2.0 + self.line_height * lines as f32;
-        self.hit_test(current.x, target_y)
+        let index = self
+            .line_index_at(current.y + current.height * 0.5)
+            .unwrap_or(0);
+        let next = if lines > 0 {
+            index
+                .saturating_add(lines as usize)
+                .min(self.lines.len() - 1)
+        } else {
+            index.saturating_sub(lines.unsigned_abs() as usize)
+        };
+        let line = &self.lines[next];
+        self.hit_test(x, line.top + line.height * 0.5)
+    }
+
+    fn line_index_at(&self, y: f32) -> Option<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let distance = |line: &ShapedLine| {
+                    if y < line.top {
+                        line.top - y
+                    } else if y > line.top + line.height {
+                        y - (line.top + line.height)
+                    } else {
+                        0.0
+                    }
+                };
+                distance(a)
+                    .partial_cmp(&distance(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
     }
 
     fn closest_line(&self, y: f32) -> Option<&ShapedLine> {
@@ -1004,5 +1147,116 @@ mod tests {
             .filter_map(|(_, attrs)| attrs.color_opt)
             .collect();
         assert!(colors.len() >= 4, "syntax palette collapsed: {spans:?}");
+    }
+
+    #[test]
+    fn raster_height_matches_shaped_content() {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape(SAMPLE, 360.0, 14.0);
+        let pixmap = engine.rasterize(SAMPLE, 360.0, doc.content_height(), 14.0, [20, 20, 20, 255]);
+        let shaped = doc.content_height().ceil() as i32;
+        assert!(
+            (pixmap.height as i32 - shaped).abs() <= 2,
+            "shaped {shaped}px pixmap {}px\n{}",
+            pixmap.height,
+            doc.debug_dump()
+        );
+        assert!(
+            doc.lines.first().is_none_or(|line| line.top >= -0.5),
+            "first line starts above the canvas: {line:?}",
+            line = doc.lines.first()
+        );
+    }
+
+    #[test]
+    fn document_end_caret_sits_on_the_last_line() {
+        let mut engine = LayoutEngine::new();
+        let text = format!("{SAMPLE}\n");
+        let doc = engine.shape(&text, 280.0, 14.0);
+        let end = text.chars().count();
+        let rect = doc.caret_rect(Caret::new(end, Affinity::After));
+        let last = doc.lines.last().expect("lines");
+        assert!(
+            (rect.y - last.top).abs() < 0.5,
+            "end caret y {:.1} last line {:.1} content {:.1}",
+            rect.y,
+            last.top,
+            doc.content_height()
+        );
+        assert!(
+            rect.y > doc.lines[0].top + last.height,
+            "end caret stayed on the first line: y {:.1}",
+            rect.y
+        );
+    }
+
+    #[test]
+    fn narrower_width_grows_content_height() {
+        let mut engine = LayoutEngine::new();
+        let wide = engine.shape(SAMPLE, 640.0, 14.0).content_height();
+        let narrow = engine.shape(SAMPLE, 220.0, 14.0).content_height();
+        assert!(
+            narrow > wide + 10.0,
+            "wrapping should make the scroll range taller: wide={wide} narrow={narrow}"
+        );
+    }
+
+    #[test]
+    fn sticky_x_survives_blank_line_into_hebrew() {
+        let mut engine = LayoutEngine::new();
+        let text = format!("{}\n\n{}", "a".repeat(40), "ש".repeat(30));
+        let doc = engine.shape(&text, 500.0, 14.0);
+        assert!(doc.lines.len() >= 3, "{}", doc.debug_dump());
+        let y0 = doc.lines[0].top + doc.lines[0].height / 2.0;
+        let start = doc.hit_test(300.0, y0);
+        let x = doc.caret_rect(start).x;
+        let mid = doc.move_vertical_at(start, 1, x);
+        assert_eq!(
+            mid.offset,
+            doc.lines[1].start_char,
+            "blank line should keep its own offset; mid={mid:?}\n{}",
+            doc.debug_dump()
+        );
+        let end = doc.move_vertical_at(mid, 1, x);
+        let from_left = doc.hit_test(0.0, doc.lines[2].top + doc.lines[2].height / 2.0);
+        assert_ne!(
+            end.offset,
+            from_left.offset,
+            "Down from a blank line collapsed to x=0; end={end:?} left={from_left:?}\n{}",
+            doc.debug_dump()
+        );
+        let landed = doc.caret_rect(end).x;
+        assert!(
+            (landed - x).abs() < 24.0,
+            "column lost across the blank line: from {x} to {landed} end={end:?}\n{}",
+            doc.debug_dump()
+        );
+    }
+
+    #[test]
+    fn underline_on_blank_line_is_a_short_mark() {
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape("ab\n\ncd", 400.0, 14.0);
+        let start = doc.lines[1].start_char;
+        let end = doc.lines[2].start_char;
+        let rects = doc.underline_rects(start..end);
+        assert_eq!(rects.len(), 1, "rects={rects:?}\n{}", doc.debug_dump());
+        assert!(rects[0].width < 40.0 && rects[0].width > 4.0, "{rects:?}");
+    }
+
+    #[test]
+    fn underline_on_latin_island_does_not_span_the_line() {
+        let mut engine = LayoutEngine::new();
+        let text = "אבג hello דהו";
+        let doc = engine.shape(text, 400.0, 14.0);
+        let rects = doc.underline_rects(4..9);
+        assert!(!rects.is_empty(), "{}", doc.debug_dump());
+        let max_w = rects.iter().map(|rect| rect.width).fold(0.0, f32::max);
+        let line_w: f32 = doc.lines[0].glyphs.iter().map(|glyph| glyph.w).sum();
+        assert!(
+            max_w < line_w * 0.75,
+            "latin island underline became a full-width bar: max={max_w} line={line_w} rects={rects:?}\n{}",
+            doc.debug_dump()
+        );
     }
 }
