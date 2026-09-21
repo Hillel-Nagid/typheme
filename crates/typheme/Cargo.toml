@@ -16,7 +16,7 @@ iced.workspace = true
 tokio.workspace = true
 arboard.workspace = true
 png.workspace = true
-rfd.workspace = true
+rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
