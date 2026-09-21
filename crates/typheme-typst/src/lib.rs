@@ -6,23 +6,33 @@ pub mod toolchain;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use typst_embed::{PageImageOptions, Project, RenderEnvironment, render_page_images, render_pdf};
 
 pub use sidecar::SidecarBackend;
 pub use toolchain::{
     DiscoveryOptions, ToolchainError, ToolchainSource, TypstToolchain, discover, install_latest,
+    probe,
 };
 
 #[derive(Debug, Clone)]
 pub struct CompileReq {
     pub source: String,
     pub generation: u64,
+    pub assets: Vec<AssetFile>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExportReq {
     pub source: String,
     pub dest: PathBuf,
+    pub assets: Vec<AssetFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +114,7 @@ impl Default for InProcessBackend {
 
 impl TypstBackend for InProcessBackend {
     fn compile_preview(&mut self, req: CompileReq) -> Result<PreviewEvent, TypstError> {
-        let project = Project::from_source(&req.source);
+        let project = project_with_assets(&req.source, req.assets)?;
         let artifact = render_page_images(
             &project,
             &self.environment,
@@ -130,12 +140,22 @@ impl TypstBackend for InProcessBackend {
     }
 
     fn export_pdf(&mut self, req: ExportReq) -> Result<PathBuf, TypstError> {
-        let project = Project::from_source(req.source);
+        let project = project_with_assets(&req.source, req.assets)?;
         let artifact = render_pdf(&project, &self.environment)
             .map_err(|error| TypstError::Render(error.to_string()))?;
         std::fs::write(&req.dest, artifact.bytes())?;
         Ok(req.dest)
     }
+}
+
+fn project_with_assets(source: &str, assets: Vec<AssetFile>) -> Result<Project, TypstError> {
+    let mut project = Project::builder("main.typ").source_file("main.typ", source);
+    for asset in assets {
+        project = project.file(asset.path, asset.bytes);
+    }
+    project
+        .build()
+        .map_err(|error| TypstError::Render(error.to_string()))
 }
 
 #[derive(Debug)]
@@ -223,6 +243,7 @@ mod tests {
             .compile_preview(CompileReq {
                 source: "= Hello\nשלום".into(),
                 generation: 7,
+                assets: Vec::new(),
             })
             .expect("compile");
         assert_eq!(event.generation, 7);
@@ -232,12 +253,37 @@ mod tests {
     }
 
     #[test]
+    fn multipage_preview_is_not_truncated_at_six() {
+        let mut backend = InProcessBackend::default();
+        let mut source = String::from("#set page(height: 80pt, width: 160pt)\n");
+        for page in 1..=8 {
+            source.push_str(&format!("= Page {page}\n"));
+            if page < 8 {
+                source.push_str("#pagebreak()\n");
+            }
+        }
+        let event = backend
+            .compile_preview(CompileReq {
+                source,
+                generation: 9,
+                assets: Vec::new(),
+            })
+            .expect("compile");
+        assert!(
+            event.pages.len() >= 8,
+            "preview truncated at {}: expected at least 8 pages",
+            event.pages.len()
+        );
+    }
+
+    #[test]
     fn invalid_source_returns_render_error() {
         let mut backend = InProcessBackend::default();
         let error = backend
             .compile_preview(CompileReq {
                 source: "#let =".into(),
                 generation: 1,
+                assets: Vec::new(),
             })
             .expect_err("invalid Typst should fail");
         assert!(matches!(error, TypstError::Render(_)));
@@ -252,6 +298,7 @@ mod tests {
             .export_pdf(ExportReq {
                 source: "= Export".into(),
                 dest: dest.clone(),
+                assets: Vec::new(),
             })
             .expect("PDF export");
         let bytes = std::fs::read(&path).expect("read PDF");

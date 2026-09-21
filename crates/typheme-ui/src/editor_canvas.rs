@@ -7,11 +7,11 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path, Stroke};
 use iced::widget::scrollable::Viewport;
-use iced::widget::{Action, Canvas, Id, scrollable, sensor};
+use iced::widget::{Action, Canvas, Id, scrollable};
 use iced::{Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use typheme_editor::{
-    Caret, Diagnostic, LayoutEngine, Selection, ShapedDoc, TextRect, VisualDirection,
+    Caret, Diagnostic, FrameInput, LayoutEngine, Selection, TextRect, VisualDirection,
 };
 
 use crate::Message as AppMessage;
@@ -56,22 +56,18 @@ pub enum Message {
     Copy,
     Cut,
     Paste,
+    Complete,
     OpenFind,
     Scrolled {
         offset_y: f32,
         viewport_h: f32,
-    },
-    /// Scrollable viewport size, from layout rather than the first wheel event.
-    Viewport {
-        width: f32,
-        height: f32,
     },
 }
 
 /// Stable id for editor `scrollable` — used by scroll-into-view tasks.
 pub const EDITOR_SCROLL_ID: &str = "typheme-editor-scroll";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct State {
     focused: bool,
     dragging: bool,
@@ -80,22 +76,11 @@ pub struct State {
     click_count: u8,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            focused: true,
-            dragging: false,
-            last_click_at: None,
-            last_click_position: None,
-            click_count: 0,
-        }
-    }
-}
-
 pub struct EditorCanvas {
     text: String,
     selection: Selection,
     diagnostics: Vec<Diagnostic>,
+    spelling_issues: Vec<Range<usize>>,
     find_matches: Vec<Range<usize>>,
     color: Color,
     font_size: f32,
@@ -104,17 +89,10 @@ pub struct EditorCanvas {
     last_width: Cell<f32>,
     scroll_offset_y: Cell<f32>,
     viewport_height: Cell<f32>,
-    /// Column preserved while moving vertically, including across blank lines.
-    preferred_x: Cell<Option<f32>>,
-    /// Reused across hit-test / caret / selection paints within a frame.
-    shaped: RefCell<Option<CachedShape>>,
-}
-
-struct CachedShape {
-    text: String,
-    width: f32,
-    font_size: f32,
-    doc: ShapedDoc,
+    vertical_goal_x: Cell<Option<f32>>,
+    text_epoch: Cell<u64>,
+    keyboard_enabled: Cell<bool>,
+    flash: Cell<Option<(usize, usize)>>,
 }
 
 impl EditorCanvas {
@@ -123,16 +101,19 @@ impl EditorCanvas {
             text: text.into(),
             selection: Selection::caret(0),
             diagnostics: Vec::new(),
+            spelling_issues: Vec::new(),
             find_matches: Vec::new(),
             color,
             font_size: FONT_SIZE_EDITOR,
             engine: RefCell::new(LayoutEngine::new()),
             cache: Cache::new(),
-            last_width: Cell::new(640.0),
+            last_width: Cell::new(1.0),
             scroll_offset_y: Cell::new(0.0),
-            viewport_height: Cell::new(1.0),
-            preferred_x: Cell::new(None),
-            shaped: RefCell::new(None),
+            viewport_height: Cell::new(600.0),
+            vertical_goal_x: Cell::new(None),
+            text_epoch: Cell::new(1),
+            keyboard_enabled: Cell::new(true),
+            flash: Cell::new(None),
         }
     }
 
@@ -141,17 +122,41 @@ impl EditorCanvas {
         text: impl Into<String>,
         selection: Selection,
         diagnostics: &[Diagnostic],
+        spelling_issues: &[Range<usize>],
         find_matches: &[Range<usize>],
     ) {
         let text = text.into();
         if self.text != text {
             self.text = text;
+            self.text_epoch.set(self.text_epoch.get().wrapping_add(1));
             self.cache.clear();
-            self.shaped.borrow_mut().take();
         }
+        self.set_overlays(selection, diagnostics, spelling_issues, find_matches);
+    }
+
+    pub fn set_overlays(
+        &mut self,
+        selection: Selection,
+        diagnostics: &[Diagnostic],
+        spelling_issues: &[Range<usize>],
+        find_matches: &[Range<usize>],
+    ) {
         self.selection = selection;
-        self.diagnostics.clone_from_slice(diagnostics);
-        self.find_matches.clone_from_slice(find_matches);
+        self.diagnostics.clear();
+        self.diagnostics.extend_from_slice(diagnostics);
+        self.spelling_issues.clear();
+        self.spelling_issues.extend_from_slice(spelling_issues);
+        self.find_matches.clear();
+        self.find_matches.extend_from_slice(find_matches);
+    }
+
+    pub fn set_keyboard_enabled(&self, enabled: bool) {
+        self.keyboard_enabled.set(enabled);
+    }
+
+    pub fn flash_range(&self, range: Option<(usize, usize)>) {
+        self.flash.set(range);
+        self.cache.clear();
     }
 
     pub fn set_color(&mut self, color: Color) {
@@ -162,23 +167,16 @@ impl EditorCanvas {
     }
 
     pub fn set_viewport(&mut self, offset_y: f32, viewport_h: f32) {
-        self.scroll_offset_y.set(offset_y.max(0.0));
+        let offset_y = offset_y.max(0.0);
+        let changed = (self.scroll_offset_y.get() - offset_y).abs() > 1.0
+            || (self.viewport_height.get() - viewport_h).abs() > 1.0;
+        self.scroll_offset_y.set(offset_y);
         if viewport_h > 1.0 {
             self.viewport_height.set(viewport_h);
         }
-    }
-
-    pub fn set_layout_viewport(&self, width: f32, height: f32) {
-        if width > 1.0 {
-            self.last_width.set(width);
+        if changed {
+            self.cache.clear();
         }
-        if height > 1.0 {
-            self.viewport_height.set(height);
-        }
-    }
-
-    pub fn clear_sticky_x(&self) {
-        self.preferred_x.set(None);
     }
 
     pub fn view(&self) -> Element<'_, AppMessage> {
@@ -189,41 +187,67 @@ impl EditorCanvas {
         let canvas = Canvas::new(self)
             .width(Fill)
             .height(Length::Fixed(content_h));
-        sensor(
-            scrollable(canvas)
-                .id(Id::new(EDITOR_SCROLL_ID))
-                .width(Fill)
-                .height(Fill)
-                .on_scroll(|viewport: Viewport| {
-                    let offset = viewport.absolute_offset();
-                    AppMessage::Editor(Message::Scrolled {
-                        offset_y: offset.y,
-                        viewport_h: viewport.bounds().height,
-                    })
-                }),
-        )
-        .on_resize(|size| {
-            AppMessage::Editor(Message::Viewport {
-                width: size.width,
-                height: size.height,
+        scrollable(canvas)
+            .id(Id::new(EDITOR_SCROLL_ID))
+            .width(Fill)
+            .height(Fill)
+            .on_scroll(|viewport: Viewport| {
+                let offset = viewport.absolute_offset();
+                AppMessage::Editor(Message::Scrolled {
+                    offset_y: offset.y,
+                    viewport_h: viewport.bounds().height,
+                })
             })
-        })
-        .into()
+            .into()
     }
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.move_visual(caret, direction))
+        self.engine.borrow_mut().move_visual(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+            direction,
+        )
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        let x = match self.preferred_x.get() {
+        let x = match self.vertical_goal_x.get() {
             Some(x) => x,
-            None => self.with_shaped(width, |doc| doc.caret_rect(caret).x),
+            None => {
+                let x = self
+                    .engine
+                    .borrow_mut()
+                    .caret_rect(
+                        FrameInput {
+                            text: &self.text,
+                            epoch: self.text_epoch.get(),
+                            width,
+                            font_size: self.font_size,
+                        },
+                        caret,
+                    )
+                    .x;
+                self.vertical_goal_x.set(Some(x));
+                x
+            }
         };
-        self.preferred_x.set(Some(x));
-        self.with_shaped(width, |doc| doc.move_vertical_at(caret, lines, x))
+        self.engine.borrow_mut().move_vertical_at(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+            lines,
+            x,
+        )
     }
 
     /// If the caret is outside the visible viewport, returns the absolute Y
@@ -234,7 +258,15 @@ impl EditorCanvas {
         if vh <= 1.0 {
             return None;
         }
-        let rect = self.with_shaped(width, |doc| doc.caret_rect(caret));
+        let rect = self.engine.borrow_mut().caret_rect(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            caret,
+        );
         scroll_offset_for_rect(rect, self.scroll_offset_y.get(), vh)
     }
 
@@ -246,37 +278,25 @@ impl EditorCanvas {
 
     fn content_height(&self) -> f32 {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.content_height())
-    }
-
-    fn with_shaped<R>(&self, width: f32, f: impl FnOnce(&ShapedDoc) -> R) -> R {
-        let width = width.max(1.0);
-        {
-            let cache = self.shaped.borrow();
-            if let Some(cached) = cache.as_ref()
-                && cached.text == self.text
-                && (cached.width - width).abs() < 0.5
-                && (cached.font_size - self.font_size).abs() < 0.01
-            {
-                return f(&cached.doc);
-            }
-        }
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, width, self.font_size);
-        let mut cache = self.shaped.borrow_mut();
-        *cache = Some(CachedShape {
-            text: self.text.clone(),
+        self.engine.borrow_mut().content_height(FrameInput {
+            text: &self.text,
+            epoch: self.text_epoch.get(),
             width,
             font_size: self.font_size,
-            doc,
-        });
-        f(&cache.as_ref().unwrap().doc)
+        })
     }
 
     fn hit_test(&self, point: Point, width: f32) -> Caret {
-        self.with_shaped(width.max(1.0), |doc| doc.hit_test(point.x, point.y))
+        self.engine.borrow_mut().hit_test(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: width.max(1.0),
+                font_size: self.font_size,
+            },
+            point.x,
+            point.y,
+        )
     }
 
     fn paint_document(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
@@ -289,11 +309,18 @@ impl EditorCanvas {
                 (self.color.b * 255.0).round() as u8,
                 (self.color.a * 255.0).round() as u8,
             ];
-            let pixmap = self.engine.borrow_mut().rasterize(
-                &self.text,
-                bounds.width,
-                bounds.height,
-                self.font_size,
+            let overscan = 64.0;
+            let window_y = (self.scroll_offset_y.get() - overscan).max(0.0);
+            let window_height = self.viewport_height.get() + overscan * 2.0;
+            let pixmap = self.engine.borrow_mut().rasterize_window(
+                FrameInput {
+                    text: &self.text,
+                    epoch: self.text_epoch.get(),
+                    width: bounds.width,
+                    font_size: self.font_size,
+                },
+                window_y,
+                window_height,
                 color,
             );
             if pixmap.width == 0 || pixmap.height == 0 {
@@ -302,7 +329,7 @@ impl EditorCanvas {
             let size = Size::new(pixmap.width as f32, pixmap.height as f32);
             let handle = Handle::from_rgba(pixmap.width, pixmap.height, pixmap.pixels);
             frame.draw_image(
-                Rectangle::new(Point::ORIGIN, size),
+                Rectangle::new(Point::new(0.0, window_y), size),
                 Image::new(handle)
                     .filter_method(FilterMethod::Nearest)
                     .snap(true),
@@ -311,9 +338,18 @@ impl EditorCanvas {
     }
 
     fn paint_selection(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rects = self.with_shaped(bounds.width.max(1.0), |doc| {
-            doc.selection_rects(self.selection)
-        });
+        let (y0, y1) = self.visible_y();
+        let rects = self.engine.borrow_mut().selection_rects(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: bounds.width.max(1.0),
+                font_size: self.font_size,
+            },
+            self.selection,
+            y0,
+            y1,
+        );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -326,13 +362,7 @@ impl EditorCanvas {
     }
 
     fn paint_find_matches(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let ranges = self.find_matches.clone();
-        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
-            ranges
-                .iter()
-                .flat_map(|range| doc.selection_rects(Selection::new(range.start, range.end)))
-                .collect()
-        });
+        let rects = self.overlay_rects(bounds.width, &self.find_matches);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -344,10 +374,29 @@ impl EditorCanvas {
         frame.into_geometry()
     }
 
+    fn paint_flash(&self, renderer: &Renderer, bounds: Rectangle, range: Range<usize>) -> Geometry {
+        let rects = self.overlay_rects(bounds.width, &[range]);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for rect in rects {
+            frame.fill_rectangle(
+                Point::new(rect.x, rect.y),
+                Size::new(rect.width.max(8.0), rect.height),
+                Color::from_rgba(0.06, 0.36, 0.38, 0.18),
+            );
+        }
+        frame.into_geometry()
+    }
+
     fn paint_caret(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let rect = self.with_shaped(bounds.width.max(1.0), |doc| {
-            doc.caret_rect(self.selection.head_caret())
-        });
+        let rect = self.engine.borrow_mut().caret_rect(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width: bounds.width.max(1.0),
+                font_size: self.font_size,
+            },
+            self.selection.head_caret(),
+        );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = Path::rectangle(
             Point::new(rect.x, rect.y),
@@ -358,56 +407,98 @@ impl EditorCanvas {
     }
 
     fn paint_diagnostics(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let diagnostics = self.diagnostics.clone();
-        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
-            diagnostics
-                .iter()
-                .flat_map(|diagnostic| doc.underline_rects(diagnostic.range.clone()))
-                .collect()
-        });
+        let ranges: Vec<Range<usize>> = self
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.range.clone())
+            .collect();
+        let rects = self.overlay_rects(bounds.width, &ranges);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
-            stroke_squiggle(&mut frame, &rect);
+            let y = rect.y + rect.height - 1.0;
+            let mut x = rect.x;
+            while x < rect.x + rect.width {
+                let path = Path::new(|builder| {
+                    builder.move_to(Point::new(x, y));
+                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
+                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
+                });
+                frame.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_width(1.0)
+                        .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
+                );
+                x += 4.0;
+            }
         }
         frame.into_geometry()
     }
-}
 
-fn stroke_squiggle(frame: &mut canvas::Frame, rect: &TextRect) {
-    let base = rect.y + rect.height - 1.2;
-    let end = rect.x + rect.width.max(4.0);
-    let path = Path::new(|builder| {
-        builder.move_to(Point::new(rect.x, base));
-        let mut x = rect.x;
-        let mut raised = true;
-        while x < end - 0.1 {
-            let next = (x + 2.0).min(end);
-            let y = if raised { base - 1.6 } else { base };
-            builder.line_to(Point::new(next, y));
-            x = next;
-            raised = !raised;
+    fn paint_spelling(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let rects = self.overlay_rects(bounds.width, &self.spelling_issues);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for rect in rects {
+            let y = rect.y + rect.height - 1.0;
+            let mut x = rect.x;
+            while x < rect.x + rect.width {
+                let path = Path::new(|builder| {
+                    builder.move_to(Point::new(x, y));
+                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
+                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
+                });
+                frame.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_width(1.0)
+                        .with_color(Color::from_rgb(0.88, 0.55, 0.12)),
+                );
+                x += 4.0;
+            }
         }
-    });
-    frame.stroke(
-        &path,
-        Stroke::default()
-            .with_width(1.0)
-            .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
-    );
-}
-
-/// Document point for both click and drag. The scrollable already translates
-/// the cursor into canvas space, so both gestures use the same origin.
-fn pointer_point(cursor: mouse::Cursor, bounds: Rectangle, allow_outside: bool) -> Option<Point> {
-    let raw = cursor.position_from(bounds.position())?;
-    let inside = raw.x >= 0.0 && raw.y >= 0.0 && raw.x <= bounds.width && raw.y <= bounds.height;
-    if !inside && !allow_outside {
-        return None;
+        frame.into_geometry()
     }
-    Some(Point::new(
-        raw.x.clamp(0.0, bounds.width.max(0.0)),
-        raw.y.clamp(0.0, bounds.height.max(0.0)),
-    ))
+
+    fn visible_y(&self) -> (f32, f32) {
+        let y0 = self.scroll_offset_y.get();
+        let y1 = y0 + self.viewport_height.get() + 64.0;
+        (y0, y1)
+    }
+
+    fn overlay_rects(&self, width: f32, ranges: &[Range<usize>]) -> Vec<TextRect> {
+        let (y0, y1) = self.visible_y();
+        let width = width.max(1.0);
+        let epoch = self.text_epoch.get();
+        let font_size = self.font_size;
+        let mut engine = self.engine.borrow_mut();
+        let span = engine.char_span_for_y(
+            FrameInput {
+                text: &self.text,
+                epoch,
+                width,
+                font_size,
+            },
+            y0,
+            y1,
+        );
+        let start = ranges.partition_point(|range| range.end <= span.start);
+        let end = start + ranges[start..].partition_point(|range| range.start < span.end);
+        let mut rects = Vec::new();
+        for range in &ranges[start..end] {
+            rects.extend(engine.selection_rects(
+                FrameInput {
+                    text: &self.text,
+                    epoch,
+                    width,
+                    font_size,
+                },
+                Selection::new(range.start, range.end),
+                y0,
+                y1,
+            ));
+        }
+        rects
+    }
 }
 
 /// Pure scroll-into-view math (unit-tested). Returns new absolute Y if a scroll is needed.
@@ -439,14 +530,14 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
 
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let Some(point) = pointer_point(cursor, bounds, false) else {
+                self.vertical_goal_x.set(None);
+                let Some(point) = cursor.position_in(bounds) else {
                     state.focused = false;
                     state.dragging = false;
                     return None;
                 };
                 state.focused = true;
                 state.dragging = true;
-                self.preferred_x.set(Some(point.x));
                 let now = Instant::now();
                 let repeated = state
                     .last_click_at
@@ -491,11 +582,10 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 Some(Action::capture())
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                let Some(point) = pointer_point(cursor, bounds, true) else {
+                let Some(point) = cursor.position_from(bounds.position()) else {
                     state.dragging = false;
                     return None;
                 };
-                self.preferred_x.set(Some(point.x));
                 publish(Message::MoveTo {
                     caret: self.hit_test(point, bounds.width),
                     extend: true,
@@ -510,9 +600,15 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 modifiers,
                 text,
                 ..
-            }) if state.focused => {
+            }) if state.focused && self.keyboard_enabled.get() => {
                 let extend = modifiers.shift();
                 let command = modifiers.command();
+                if !matches!(
+                    key.as_ref(),
+                    Key::Named(Named::ArrowUp | Named::ArrowDown | Named::PageUp | Named::PageDown)
+                ) {
+                    self.vertical_goal_x.set(None);
+                }
                 match key.as_ref() {
                     Key::Named(Named::ArrowLeft) if command => publish(Message::MoveWord {
                         direction: -1,
@@ -537,15 +633,19 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                         publish(Message::MoveVertical { lines: 1, extend })
                     }
                     Key::Named(Named::Home) if command => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveDocumentBoundary { end: false, extend })
                     }
                     Key::Named(Named::End) if command => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveDocumentBoundary { end: true, extend })
                     }
                     Key::Named(Named::Home) => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveLineBoundary { end: false, extend })
                     }
                     Key::Named(Named::End) => {
+                        self.vertical_goal_x.set(None);
                         publish(Message::MoveLineBoundary { end: true, extend })
                     }
                     Key::Named(Named::PageUp) => publish(Message::MoveVertical {
@@ -560,25 +660,47 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Named(Named::Delete) => publish(Message::Delete),
                     Key::Named(Named::Enter) => publish(Message::Insert("\n".into())),
                     Key::Named(Named::Tab) => publish(Message::Insert("\t".into())),
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("a") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("a") =>
+                    {
                         publish(Message::SelectAll)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("c") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("c") =>
+                    {
                         publish(Message::Copy)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("x") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("x") =>
+                    {
                         publish(Message::Cut)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("v") => {
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("v") =>
+                    {
                         publish(Message::Paste)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("f") => {
+                    Key::Character(" ") if command => publish(Message::Complete),
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("f") =>
+                    {
                         publish(Message::OpenFind)
                     }
-                    Key::Character(value) if command && value.eq_ignore_ascii_case("s") => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::SaveDocument))
-                            .and_capture(),
-                    ),
                     Key::Character(value)
                         if command && extend && value.eq_ignore_ascii_case("z") =>
                     {
@@ -590,18 +712,6 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Character(value) if command && value.eq_ignore_ascii_case("y") => {
                         publish(Message::Redo)
                     }
-                    Key::Character("=" | "+") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomIn))
-                            .and_capture(),
-                    ),
-                    Key::Character("-") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomOut))
-                            .and_capture(),
-                    ),
-                    Key::Character("0") if command => Some(
-                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomReset))
-                            .and_capture(),
-                    ),
                     _ if !command && !modifiers.alt() => text
                         .as_ref()
                         .filter(|value| !value.chars().any(char::is_control))
@@ -613,7 +723,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 }
             }
             canvas::Event::InputMethod(iced::advanced::input_method::Event::Commit(text))
-                if state.focused =>
+                if state.focused && self.keyboard_enabled.get() =>
             {
                 publish(Message::Insert(text.clone()))
             }
@@ -629,9 +739,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        if bounds.width > 1.0 {
-            self.last_width.set(bounds.width);
-        }
+        self.last_width.set(bounds.width);
         let mut layers = Vec::with_capacity(3);
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
@@ -642,6 +750,14 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         layers.push(self.paint_document(renderer, bounds));
         if !self.diagnostics.is_empty() {
             layers.push(self.paint_diagnostics(renderer, bounds));
+        }
+        if !self.spelling_issues.is_empty() {
+            layers.push(self.paint_spelling(renderer, bounds));
+        }
+        if let Some((start, end)) = self.flash.get()
+            && end > start
+        {
+            layers.push(self.paint_flash(renderer, bounds, start..end));
         }
         if state.focused && !self.selection.has_range() {
             layers.push(self.paint_caret(renderer, bounds));
@@ -743,5 +859,14 @@ mod tests {
         };
         let next = scroll_offset_for_rect(rect, 400.0, 200.0).expect("should scroll up");
         assert!(next < 50.0, "expected near-top scroll, got {next}");
+    }
+
+    #[test]
+    fn overlay_ranges_can_change_length_between_frames() {
+        let mut editor = EditorCanvas::new("hello", Color::BLACK);
+        let spelling = vec![0..2, 2..5];
+        let matches = vec![1..2, 3..4];
+        editor.set_document("hello", Selection::caret(0), &[], &spelling, &matches);
+        editor.set_document("hello", Selection::caret(0), &[], &[], &[]);
     }
 }

@@ -2,7 +2,8 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,11 +14,21 @@ const URI: &str = "file:///typheme/main.typ";
 #[derive(Debug)]
 pub struct LspClient {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    outbound: Arc<Outbound>,
     snapshot: Arc<Mutex<Option<DiagnosticSnapshot>>>,
-    opened: bool,
-    next_id: u64,
     pub pair_identity: String,
+}
+
+struct Outbound {
+    pending: Mutex<Option<(String, u64)>>,
+    cv: Condvar,
+    stop: AtomicBool,
+}
+
+impl std::fmt::Debug for Outbound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Outbound")
+    }
 }
 
 impl LspClient {
@@ -43,24 +54,40 @@ impl LspClient {
         let reader_snapshot = Arc::clone(&snapshot);
         std::thread::spawn(move || read_bridge_output(stdout, reader_snapshot));
 
-        let mut client = Self {
-            child,
-            stdin,
-            snapshot,
-            opened: false,
-            next_id: 1,
-            pair_identity: format!("typst-{typst_version}/typheme-bridge-1"),
-        };
-        client.request(
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": "file:///typheme",
-                "capabilities": {}
+        let mut startup = stdin;
+        let mut next_id = 1u64;
+        write_message(
+            &mut startup,
+            &json!({
+                "jsonrpc":"2.0",
+                "id": next_id,
+                "method": "initialize",
+                "params": {
+                    "processId": std::process::id(),
+                    "rootUri": "file:///typheme",
+                    "capabilities": {}
+                }
             }),
         )?;
-        client.notify("initialized", json!({}))?;
-        Ok(client)
+        next_id += 1;
+        let _ = next_id;
+        write_message(
+            &mut startup,
+            &json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        )?;
+        let outbound = Arc::new(Outbound {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let writer_outbound = Arc::clone(&outbound);
+        std::thread::spawn(move || lsp_writer(startup, writer_outbound));
+        Ok(Self {
+            child,
+            outbound,
+            snapshot,
+            pair_identity: format!("typst-{typst_version}/typheme-bridge-1"),
+        })
     }
 
     pub fn sync_document(&mut self, text: &str, version: u64) -> io::Result<()> {
@@ -70,28 +97,11 @@ impl LspClient {
                 "LSP bridge exited",
             ));
         }
-        if self.opened {
-            self.notify(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": {"uri": URI, "version": version},
-                    "contentChanges": [{"text": text}]
-                }),
-            )
-        } else {
-            self.opened = true;
-            self.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": URI,
-                        "languageId": "typst",
-                        "version": version,
-                        "text": text
-                    }
-                }),
-            )
+        if let Ok(mut pending) = self.outbound.pending.lock() {
+            *pending = Some((text.to_owned(), version));
         }
+        self.outbound.cv.notify_one();
+        Ok(())
     }
 
     pub fn diagnostics(&self, text: &str) -> Option<(u64, Vec<Diagnostic>)> {
@@ -126,30 +136,65 @@ impl LspClient {
             .collect();
         Some((snapshot.version, diagnostics))
     }
-
-    fn request(&mut self, method: &str, params: Value) -> io::Result<()> {
-        let id = self.next_id;
-        self.next_id += 1;
-        write_message(
-            &mut self.stdin,
-            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
-        )
-    }
-
-    fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
-        write_message(
-            &mut self.stdin,
-            &json!({"jsonrpc":"2.0","method":method,"params":params}),
-        )
-    }
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        let _ = self.request("shutdown", Value::Null);
-        let _ = self.notify("exit", Value::Null);
+        self.outbound.stop.store(true, Ordering::Relaxed);
+        self.outbound.cv.notify_one();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn lsp_writer(mut stdin: BufWriter<ChildStdin>, outbound: Arc<Outbound>) {
+    let mut opened = false;
+    loop {
+        let job = {
+            let Ok(mut pending) = outbound.pending.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = pending.take() {
+                    break job;
+                }
+                if outbound.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                pending = outbound
+                    .cv
+                    .wait(pending)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+        };
+        let (text, version) = job;
+        let message = if opened {
+            json!({
+                "jsonrpc":"2.0",
+                "method":"textDocument/didChange",
+                "params":{
+                    "textDocument": {"uri": URI, "version": version},
+                    "contentChanges": [{"text": text}]
+                }
+            })
+        } else {
+            opened = true;
+            json!({
+                "jsonrpc":"2.0",
+                "method":"textDocument/didOpen",
+                "params":{
+                    "textDocument": {
+                        "uri": URI,
+                        "languageId": "typst",
+                        "version": version,
+                        "text": text
+                    }
+                }
+            })
+        };
+        if write_message(&mut stdin, &message).is_err() {
+            return;
+        }
     }
 }
 

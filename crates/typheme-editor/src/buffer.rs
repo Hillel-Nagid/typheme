@@ -50,6 +50,36 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    pub fn find_all(&self, query: &str) -> Vec<Range<usize>> {
+        crate::search::find_all(&self.rope, query, true)
+    }
+
+    pub fn find_all_case_insensitive(&self, query: &str) -> Vec<Range<usize>> {
+        crate::search::find_all(&self.rope, query, false)
+    }
+
+    pub fn count_matches(&self, query: &str) -> usize {
+        crate::search::count_matches(&self.rope, query, true)
+    }
+
+    pub fn find_next(&self, query: &str, from: usize) -> Option<Range<usize>> {
+        crate::search::find_next(&self.rope, query, from, true)
+    }
+
+    pub fn find_prev(&self, query: &str, before: usize) -> Option<Range<usize>> {
+        crate::search::find_prev(&self.rope, query, before, true)
+    }
+
+    /// Hits that overlap `range`, at most `limit`, without copying the document.
+    pub fn find_in_range(
+        &self,
+        query: &str,
+        range: Range<usize>,
+        limit: usize,
+    ) -> Vec<Range<usize>> {
+        crate::search::find_in_range(&self.rope, query, range, limit, true)
+    }
+
     pub fn slice(&self, range: Range<usize>) -> String {
         let range = self.clamp_range(range);
         if range.start >= range.end {

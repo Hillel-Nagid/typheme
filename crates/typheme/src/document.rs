@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use typheme_editor::Session;
+use typheme_editor::{
+    DocumentSettings, Session, SpellingIssue, StructureIndex, parse_modeline, spellcheck,
+};
 use typheme_preview::PreviewState;
+use typheme_typst::AssetFile;
 
 static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
 
@@ -16,6 +19,10 @@ pub struct Document {
     pub preview: PreviewState,
     pub draft_id: String,
     pub find: FindState,
+    pub settings: DocumentSettings,
+    pub structure: StructureIndex,
+    pub spelling: Vec<SpellingIssue>,
+    pub assets: Vec<AssetFile>,
 }
 
 impl Document {
@@ -26,21 +33,36 @@ impl Document {
             preview: PreviewState::new(),
             draft_id: new_draft_id(),
             find: FindState::default(),
+            settings: DocumentSettings::default(),
+            structure: StructureIndex::default(),
+            spelling: Vec::new(),
+            assets: Vec::new(),
         }
     }
 
     pub fn from_text(text: impl AsRef<str>, path: Option<PathBuf>) -> Self {
+        let text = text.as_ref();
         Self {
             path,
             session: Session::from_text(text),
             preview: PreviewState::new(),
             draft_id: new_draft_id(),
             find: FindState::default(),
+            settings: parse_modeline(text),
+            structure: StructureIndex::parse(text),
+            spelling: spellcheck(text).1,
+            assets: Vec::new(),
         }
     }
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a Typst file: {}", path.display()),
+            ));
+        }
         let bytes = std::fs::read(path)?;
         let text = String::from_utf8(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -69,11 +91,17 @@ impl Document {
 
     pub fn update_find(&mut self, query: String) {
         self.find.query = query;
-        self.find.matches = find_char_ranges(&self.session.buffer().as_text(), &self.find.query);
+        self.find.matches = self.session.buffer().find_all(&self.find.query);
         self.find.current = self
             .find
             .current
             .min(self.find.matches.len().saturating_sub(1));
+    }
+
+    pub fn refresh_settings(&mut self) {
+        let text = self.session.buffer().as_text();
+        self.settings = parse_modeline(&text);
+        self.structure = StructureIndex::parse(&text);
     }
 
     pub fn next_match(&mut self) -> Option<Range<usize>> {
@@ -101,7 +129,23 @@ impl Document {
             id: self.draft_id.clone(),
             path: self.path.clone(),
             text: self.session.buffer().as_text(),
+            assets: self.assets.clone(),
         }
+    }
+
+    pub fn add_image_asset(&mut self, png: Vec<u8>) -> String {
+        let name = format!(
+            "pasted-{:x}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let path = format!("assets/{name}");
+        self.assets.push(AssetFile {
+            path: path.clone(),
+            bytes: png,
+        });
+        path
     }
 
     pub fn recover_drafts() -> io::Result<Vec<Self>> {
@@ -123,6 +167,7 @@ impl Document {
             };
             let mut document = Self::from_text(payload.text, payload.path);
             document.draft_id = payload.id;
+            document.assets = payload.assets;
             document.session.mark_dirty();
             documents.push(document);
         }
@@ -152,6 +197,8 @@ pub struct DraftPayload {
     pub id: String,
     pub path: Option<PathBuf>,
     pub text: String,
+    #[serde(default)]
+    pub assets: Vec<AssetFile>,
 }
 
 impl DraftPayload {
@@ -174,12 +221,25 @@ impl DraftPayload {
 pub struct SavePayload {
     pub path: PathBuf,
     pub text: String,
+    pub assets: Vec<AssetFile>,
 }
 
 impl SavePayload {
     pub fn write(self) -> io::Result<PathBuf> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
+            for asset in &self.assets {
+                let target = parent.join(&asset.path);
+                if let Some(asset_parent) = target.parent() {
+                    std::fs::create_dir_all(asset_parent)?;
+                }
+                let temp = target.with_extension("asset-saving");
+                std::fs::write(&temp, &asset.bytes)?;
+                if target.exists() {
+                    std::fs::remove_file(&target)?;
+                }
+                std::fs::rename(temp, target)?;
+            }
         }
         let temp = self.path.with_extension("typheme-saving");
         let backup = self.path.with_extension("typheme-backup");
@@ -200,18 +260,6 @@ impl SavePayload {
     }
 }
 
-fn find_char_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    text.match_indices(query)
-        .map(|(byte, matched)| {
-            let start = text[..byte].chars().count();
-            start..start + matched.chars().count()
-        })
-        .collect()
-}
-
 fn new_draft_id() -> String {
     let sequence = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -221,9 +269,7 @@ fn new_draft_id() -> String {
 }
 
 fn draft_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    typheme_typst::toolchain::data_root()
         .join("Typheme")
         .join("drafts")
 }
@@ -231,6 +277,15 @@ fn draft_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("typheme-open-dir-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let err = Document::open(&dir).expect_err("directory must not open");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn utf8_document_round_trips_atomically() {
@@ -241,6 +296,7 @@ mod tests {
         let saved = SavePayload {
             path: path.clone(),
             text: document.session.buffer().as_text(),
+            assets: Vec::new(),
         }
         .write()
         .expect("save document");
