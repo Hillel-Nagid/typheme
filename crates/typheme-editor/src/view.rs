@@ -171,7 +171,7 @@ impl LayoutEngine {
         let text_changed = !self.view.ready || self.view.epoch != epoch;
         self.view.width = width;
         self.view.font_size = font_size;
-        self.view.line_height = Metrics::relative(font_size, 1.4).line_height;
+        self.view.line_height = Metrics::relative(font_size, self.line_height_ratio).line_height;
         if (self.view.advance_font - font_size).abs() > 0.01 || self.view.advance <= 0.0 {
             let rows = self.layout_rows("M", 10_000.0, font_size, 0, false, None);
             self.view.advance = rows

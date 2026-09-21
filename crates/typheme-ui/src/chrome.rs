@@ -1,7 +1,8 @@
+use iced::mouse;
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, space, stack, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Shadow, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow, Vector};
 
 use typheme_preview::FollowMode;
 
@@ -42,8 +43,10 @@ pub enum Message {
     FindChanged(String),
     ReplaceChanged(String),
     FindNext,
+    FindPrev,
     ReplaceCurrent,
     CloseFind,
+    ToggleFindCase,
     Menu(MenuId),
     CloseMenu,
     MenuAction(Action),
@@ -65,6 +68,17 @@ pub enum Message {
     CloseCommandPalette,
     RunPalette,
     DismissAbout,
+    OpenPreferences,
+    PreferencesSection(usize),
+    PreferencesFont(usize),
+    PreferencesFontSize(String),
+    PreferencesToggleSpellcheck,
+    PreferencesToggleWordWrap,
+    PreferencesTheme(usize),
+    PreferencesTypstPath(String),
+    PreferencesToggleAutosave,
+    PreferencesCancel,
+    PreferencesApply,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +108,7 @@ pub enum Action {
     Paste,
     Find,
     Replace,
+    Preferences,
     SelectAll,
     TogglePreview,
     ToggleOutline,
@@ -154,6 +169,16 @@ pub struct Chrome {
     pub about: bool,
     pub split: f32,
     pub drawer_width: f32,
+    pub preferences_open: bool,
+    pub preferences_section: usize,
+    pub preferences_font: usize,
+    pub preferences_font_size: String,
+    pub preferences_spellcheck: bool,
+    pub preferences_word_wrap: bool,
+    pub preferences_theme: usize,
+    pub preferences_typst_path: String,
+    pub preferences_autosave: bool,
+    pub find_case_sensitive: bool,
 }
 
 pub fn view<'a>(
@@ -173,6 +198,7 @@ pub fn view<'a>(
                     .height(Fill)
                     .style(move |_| fill(p.hairline)),
             )
+            .interaction(mouse::Interaction::ResizingHorizontally)
             .on_press(AppMessage::Chrome(Message::DrawerEdgeStart))
             .on_move(|point| AppMessage::Chrome(Message::DrawerEdge(point.x)))
             .on_release(AppMessage::Chrome(Message::DrawerEdgeEnd)),
@@ -192,6 +218,7 @@ pub fn view<'a>(
             .height(Fill)
             .style(move |_| fill(p.hairline)),
     )
+    .interaction(mouse::Interaction::ResizingHorizontally)
     .on_press(AppMessage::Chrome(Message::SplitDragStart))
     .on_move(|point| AppMessage::Chrome(Message::SplitDrag(point.x)))
     .on_release(AppMessage::Chrome(Message::SplitDragEnd));
@@ -247,6 +274,20 @@ pub fn view<'a>(
         .height(Fill)
         .style(move |_| fill(p.desk));
 
+    let shell: Element<'_, AppMessage> = if chrome.preferences_open {
+        stack![
+            shell,
+            mouse_area(space::horizontal().width(Fill).height(Fill))
+                .on_press(AppMessage::Chrome(Message::PreferencesCancel)),
+            preferences_dialog(&chrome),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    } else {
+        shell.into()
+    };
+
     if let Some(menu) = chrome.menu {
         stack![
             shell,
@@ -258,7 +299,7 @@ pub fn view<'a>(
         .height(Fill)
         .into()
     } else {
-        shell.into()
+        shell
     }
 }
 
@@ -267,6 +308,7 @@ pub fn find_bar<'a>(
     replacement: &'a str,
     current: usize,
     matches: usize,
+    case_sensitive: bool,
     p: Palette,
 ) -> Element<'a, AppMessage> {
     let count = if matches == 0 {
@@ -274,15 +316,21 @@ pub fn find_bar<'a>(
     } else {
         format!("{}/{}", current + 1, matches)
     };
+    let case_label = if case_sensitive { "Aa" } else { "aa" };
     container(
         row![
             text_input("Find", query)
+                .id("typheme-find-input")
                 .on_input(|value| AppMessage::Chrome(Message::FindChanged(value)))
+                .on_submit(AppMessage::Chrome(Message::FindNext))
                 .padding([5, 8]),
             text(count).size(FONT_SIZE_UI).color(p.text_secondary),
+            ghost_button(case_label, Message::ToggleFindCase, p),
+            ghost_button("Prev", Message::FindPrev, p),
             ghost_button("Next", Message::FindNext, p),
             text_input("Replace", replacement)
                 .on_input(|value| AppMessage::Chrome(Message::ReplaceChanged(value)))
+                .on_submit(AppMessage::Chrome(Message::ReplaceCurrent))
                 .padding([5, 8]),
             ghost_button("Replace", Message::ReplaceCurrent, p),
             ghost_button("×", Message::CloseFind, p),
@@ -716,7 +764,7 @@ fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
             (180.0, items)
         }
         MenuId::Edit => (
-            58.0,
+            72.0,
             vec![
                 entry("Undo", "Ctrl+Z", Message::MenuAction(Action::Undo)),
                 entry("Redo", "Ctrl+Y", Message::MenuAction(Action::Redo)),
@@ -730,10 +778,15 @@ fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
                     "Ctrl+A",
                     Message::MenuAction(Action::SelectAll),
                 ),
+                entry(
+                    "Preferences…",
+                    "Ctrl+,",
+                    Message::MenuAction(Action::Preferences),
+                ),
             ],
         ),
         MenuId::View => (
-            108.0,
+            128.0,
             vec![
                 entry(
                     "Preview",
@@ -757,6 +810,7 @@ fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
                     "Ctrl+Shift+F",
                     Message::MenuAction(Action::ToggleFocus),
                 ),
+                entry("Toggle theme", "", Message::ToggleTheme),
             ],
         ),
         MenuId::Zoom => (
@@ -875,6 +929,7 @@ fn command_catalog() -> Vec<(&'static str, Action)> {
         ("Redo", Action::Redo),
         ("Find", Action::Find),
         ("Replace", Action::Replace),
+        ("Preferences", Action::Preferences),
         ("Preview", Action::TogglePreview),
         ("Outline", Action::ToggleOutline),
         ("Labels", Action::ToggleLabels),
@@ -985,6 +1040,7 @@ fn diagnostics_drawer(chrome: &Chrome) -> Element<'static, AppMessage> {
                 .height(6)
                 .style(move |_| fill(p.hairline)),
         )
+        .interaction(mouse::Interaction::ResizingVertically)
         .on_press(AppMessage::Chrome(Message::DiagnosticsDragStart))
         .on_move(|point| AppMessage::Chrome(Message::DiagnosticsDrag(point.y)))
         .on_release(AppMessage::Chrome(Message::DiagnosticsDragEnd)),
@@ -1008,6 +1064,202 @@ fn diagnostics_drawer(chrome: &Chrome) -> Element<'static, AppMessage> {
         .width(Fill)
         .height(chrome.diagnostics_height)
         .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE))
+        .into()
+}
+
+fn preferences_dialog(chrome: &Chrome) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    const SECTIONS: [&str; 5] = ["Editor", "Preview", "Appearance", "Typst", "Files"];
+    const FONTS: [&str; 4] = ["Segoe UI", "Cascadia Mono", "Consolas", "System Mono"];
+    const THEMES: [&str; 3] = ["System", "Light", "Dark"];
+
+    let mut nav = column![].spacing(4);
+    for (index, label) in SECTIONS.iter().enumerate() {
+        let selected = chrome.preferences_section == index;
+        nav = nav.push(
+            button(text(*label).size(FONT_SIZE_UI).color(if selected {
+                p.accent_on
+            } else {
+                p.text_primary
+            }))
+            .on_press(AppMessage::Chrome(Message::PreferencesSection(index)))
+            .width(Fill)
+            .padding([8, 12])
+            .style(move |_, _| button::Style {
+                background: selected.then_some(Background::Color(p.accent)),
+                text_color: if selected {
+                    p.accent_on
+                } else {
+                    p.text_primary
+                },
+                border: Border {
+                    radius: RADIUS_CONTROL.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..button::Style::default()
+            }),
+        );
+    }
+
+    let content: Element<'_, AppMessage> = match chrome.preferences_section {
+        0 => {
+            let mut fonts = row![].spacing(6);
+            for (index, label) in FONTS.iter().enumerate() {
+                let selected = chrome.preferences_font == index;
+                fonts = fonts.push(ghost_button_owned(
+                    if selected {
+                        format!("[{label}]")
+                    } else {
+                        (*label).to_owned()
+                    },
+                    Message::PreferencesFont(index),
+                    p,
+                ));
+            }
+            column![
+                text("Font family").size(FONT_SIZE_UI).color(p.text_secondary),
+                fonts,
+                text("Size").size(FONT_SIZE_UI).color(p.text_secondary),
+                text_input("15", &chrome.preferences_font_size)
+                    .on_input(|value| AppMessage::Chrome(Message::PreferencesFontSize(value)))
+                    .padding([5, 8])
+                    .width(80),
+                text("שלום · Hello — sample line")
+                    .size(
+                        chrome
+                            .preferences_font_size
+                            .parse::<f32>()
+                            .unwrap_or(15.0)
+                            .clamp(10.0, 28.0)
+                    )
+                    .color(p.text_primary),
+                ghost_button_owned(
+                    if chrome.preferences_word_wrap {
+                        "Word wrap: On".into()
+                    } else {
+                        "Word wrap: Off".into()
+                    },
+                    Message::PreferencesToggleWordWrap,
+                    p,
+                ),
+                ghost_button_owned(
+                    if chrome.preferences_spellcheck {
+                        "Spellcheck: On".into()
+                    } else {
+                        "Spellcheck: Off".into()
+                    },
+                    Message::PreferencesToggleSpellcheck,
+                    p,
+                ),
+                text("Spell languages stay gated until spellcheck is on.")
+                    .size(FONT_SIZE_UI)
+                    .color(p.text_mute),
+            ]
+            .spacing(10)
+            .into()
+        }
+        1 => column![
+            text("Default zoom: Fit width")
+                .size(FONT_SIZE_UI)
+                .color(p.text_primary),
+            text("Default mode: Live (Frozen stays on the preview header).")
+                .size(FONT_SIZE_UI)
+                .color(p.text_secondary),
+            text("Follow caret: on when Live")
+                .size(FONT_SIZE_UI)
+                .color(p.text_secondary),
+        ]
+        .spacing(10)
+        .into(),
+        2 => {
+            let mut themes = row![].spacing(6);
+            for (index, label) in THEMES.iter().enumerate() {
+                let selected = chrome.preferences_theme == index;
+                themes = themes.push(ghost_button_owned(
+                    if selected {
+                        format!("[{label}]")
+                    } else {
+                        (*label).to_owned()
+                    },
+                    Message::PreferencesTheme(index),
+                    p,
+                ));
+            }
+            column![
+                text("Theme").size(FONT_SIZE_UI).color(p.text_secondary),
+                themes,
+            ]
+            .spacing(10)
+            .into()
+        }
+        3 => column![
+            text("Typst executable override")
+                .size(FONT_SIZE_UI)
+                .color(p.text_secondary),
+            text_input("Leave empty to use discovered Typst", &chrome.preferences_typst_path)
+                .on_input(|value| AppMessage::Chrome(Message::PreferencesTypstPath(value)))
+                .padding([5, 8]),
+            ghost_button("Choose Typst…", Message::ChooseToolchain, p),
+        ]
+        .spacing(10)
+        .into(),
+        _ => column![
+            ghost_button_owned(
+                if chrome.preferences_autosave {
+                    "Autosave: On".into()
+                } else {
+                    "Autosave: Off".into()
+                },
+                Message::PreferencesToggleAutosave,
+                p,
+            ),
+            text("Recent files feed the OS jump list (12 by default).")
+                .size(FONT_SIZE_UI)
+                .color(p.text_mute),
+        ]
+        .spacing(10)
+        .into(),
+    };
+
+    let dialog = container(
+        column![
+            text("Preferences").size(16.0).color(p.text_primary),
+            row![
+                container(nav).width(160).padding(Padding {
+                    top: 0.0,
+                    right: 8.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                }),
+                container(content).width(Fill).padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 8.0,
+                }),
+            ]
+            .height(360),
+            row![
+                space::horizontal(),
+                ghost_button("Cancel", Message::PreferencesCancel, p),
+                pill("OK", p.accent, p.accent_on, Message::PreferencesApply),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .padding(16),
+    )
+    .width(900)
+    .height(560)
+    .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE));
+
+    container(dialog)
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
         .into()
 }
 

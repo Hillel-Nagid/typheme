@@ -88,7 +88,7 @@ pub const SPACE_EDITOR_PADDING: f32 = 28.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_PAGE: f32 = 2.0;
 pub const FONT_SIZE_UI: f32 = 13.0;
-pub const FONT_SIZE_EDITOR: f32 = 14.0;
+pub const FONT_SIZE_EDITOR: f32 = 15.0;
 
 const fn hex(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgb8(r, g, b)

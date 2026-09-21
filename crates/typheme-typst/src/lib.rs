@@ -48,6 +48,8 @@ pub struct PagePixmap {
     pub width: u32,
     pub height: u32,
     pub png: Arc<[u8]>,
+    /// Optional vector page for zoom-stable preview (sidecar SVG path).
+    pub svg: Option<Arc<[u8]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +130,7 @@ impl TypstBackend for InProcessBackend {
                 width: page.width(),
                 height: page.height(),
                 png: Arc::from(page.bytes()),
+                svg: None,
             })
             .collect();
         let source_regions = approximate_source_regions(&req.source, &pages);

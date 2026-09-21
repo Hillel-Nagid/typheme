@@ -189,6 +189,7 @@ mod tests {
                 width: 10,
                 height: 20,
                 png: Arc::from([marker]),
+                svg: None,
             }],
             diagnostics: Vec::new(),
             source_regions: vec![SourceRegion {
@@ -249,11 +250,13 @@ mod tests {
                     width: 10,
                     height: 20,
                     png: Arc::from([1]),
+                    svg: None,
                 },
                 PagePixmap {
                     width: 10,
                     height: 20,
                     png: Arc::from([2]),
+                    svg: None,
                 },
             ],
             diagnostics: Vec::new(),

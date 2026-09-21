@@ -197,10 +197,12 @@ impl PreviewCanvas {
 
     fn set_zoom(&mut self, zoom: f32) {
         let zoom = zoom.clamp(0.25, 4.0);
-        if (self.zoom - zoom).abs() > f32::EPSILON {
-            self.zoom = zoom;
-            self.cache.clear();
-        }
+        self.zoom = zoom;
+        self.cache.clear();
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.cache.clear();
     }
 
     fn content_size(&self) -> Size {
@@ -356,9 +358,7 @@ impl canvas::Program<AppMessage> for &PreviewCanvas {
                 }
                 frame.draw_image(
                     Rectangle::new(origin, size),
-                    Image::new(handle.clone())
-                        .filter_method(FilterMethod::Linear)
-                        .snap(true),
+                    Image::new(handle.clone()).filter_method(FilterMethod::Linear),
                 );
             }
 

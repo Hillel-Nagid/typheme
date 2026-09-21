@@ -156,7 +156,7 @@ impl SidecarBackend {
                 "--format",
                 "png",
                 "--ppi",
-                "108",
+                "144",
                 "--diagnostic-format",
                 "short",
             ])
@@ -166,6 +166,20 @@ impl SidecarBackend {
             .map_err(|error| {
                 TypstError::Process(format!("could not start Typst compile: {error}"))
             })?;
+        let _ = Command::new(&self.toolchain.executable)
+            .current_dir(&self.root)
+            .args([
+                "compile",
+                "main.typ",
+                "page-{0p}.svg",
+                "--format",
+                "svg",
+                "--diagnostic-format",
+                "short",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let pages = read_pages(&self.root)?;
         if pages.is_empty() {
             return Err(TypstError::Process(if output.status.success() {
@@ -249,13 +263,20 @@ fn read_pages(root: &Path) -> Result<Vec<PagePixmap>, TypstError> {
     paths
         .into_iter()
         .map(|path| {
-            let png = fs::read(path)?;
+            let png = fs::read(&path)?;
             let (width, height) = png_dimensions(&png)
                 .ok_or_else(|| TypstError::Process("Typst produced an invalid PNG page".into()))?;
+            let svg = path
+                .with_extension("svg")
+                .exists()
+                .then(|| fs::read(path.with_extension("svg")).ok())
+                .flatten()
+                .map(Arc::from);
             Ok(PagePixmap {
                 width,
                 height,
                 png: Arc::from(png),
+                svg,
             })
         })
         .collect()

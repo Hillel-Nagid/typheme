@@ -12,6 +12,8 @@ pub struct LayoutEngine {
     pub(crate) buffer: Buffer,
     pub(crate) swash: SwashCache,
     pub(crate) view: ViewCache,
+    pub(crate) font_family: String,
+    pub(crate) line_height_ratio: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,18 +95,45 @@ pub struct RasterPixmap {
 impl LayoutEngine {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
-        let metrics = Metrics::relative(14.0, 1.4);
+        let metrics = Metrics::relative(15.0, 1.45);
         let buffer = Buffer::new(&mut font_system, metrics);
         Self {
             font_system,
             buffer,
             swash: SwashCache::new(),
             view: ViewCache::new(),
+            font_family: "Segoe UI".into(),
+            line_height_ratio: 1.45,
+        }
+    }
+
+    pub fn set_font_family(&mut self, family: impl Into<String>) {
+        let family = family.into();
+        if self.font_family != family {
+            self.font_family = family;
+            self.view = ViewCache::new();
+        }
+    }
+
+    pub fn set_line_height_ratio(&mut self, ratio: f32) {
+        let ratio = ratio.clamp(1.0, 2.5);
+        if (self.line_height_ratio - ratio).abs() > 0.001 {
+            self.line_height_ratio = ratio;
+            self.view = ViewCache::new();
+        }
+    }
+
+    fn family(&self) -> Family<'static> {
+        match self.font_family.as_str() {
+            "Segoe UI" => Family::Name("Segoe UI"),
+            "Cascadia Mono" => Family::Name("Cascadia Mono"),
+            "Consolas" => Family::Name("Consolas"),
+            _ => Family::Monospace,
         }
     }
 
     pub fn shape(&mut self, text: &str, width: f32, font_size: f32) -> ShapedDoc {
-        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        let metrics = Metrics::relative(font_size.max(1.0), self.line_height_ratio);
         let parts: Vec<&str> = text.split('\n').collect();
         let mut lines = Vec::new();
         let mut carry = Carry::None;
@@ -261,7 +290,7 @@ impl LayoutEngine {
         color: Option<[u8; 4]>,
     ) -> Vec<LineRow> {
         self.layout_text(text, width, font_size, color);
-        let metrics_h = Metrics::relative(font_size.max(1.0), 1.4).line_height;
+        let metrics_h = Metrics::relative(font_size.max(1.0), self.line_height_ratio).line_height;
         let mut rows = Vec::new();
         for run in self.buffer.layout_runs() {
             let prefix = filtered_prefix(run.text);
@@ -332,12 +361,13 @@ impl LayoutEngine {
     }
 
     fn layout_text(&mut self, text: &str, width: f32, font_size: f32, color: Option<[u8; 4]>) {
-        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        let metrics = Metrics::relative(font_size.max(1.0), self.line_height_ratio);
         self.buffer.set_metrics(metrics);
         self.buffer.set_size(Some(width.max(1.0)), None);
+        let family = self.family();
         if let Some(rgba) = color {
             let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
-            let default_attrs = Attrs::new().family(Family::Monospace).color(color);
+            let default_attrs = Attrs::new().family(family).color(color);
             if text.is_empty() {
                 self.buffer
                     .set_text(text, &default_attrs, Shaping::Advanced, None);
@@ -347,7 +377,7 @@ impl LayoutEngine {
                     .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
             }
         } else {
-            let attrs = Attrs::new().family(Family::Monospace);
+            let attrs = Attrs::new().family(family);
             self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
         }
         self.buffer.shape_until_scroll(&mut self.font_system, false);

@@ -159,6 +159,24 @@ impl EditorCanvas {
         self.cache.clear();
     }
 
+    pub fn set_font_size(&mut self, size: f32) {
+        let size = size.clamp(10.0, 28.0);
+        if (self.font_size - size).abs() > f32::EPSILON {
+            self.font_size = size;
+            self.cache.clear();
+        }
+    }
+
+    pub fn set_font_family(&mut self, family: &str) {
+        self.engine.borrow_mut().set_font_family(family);
+        self.cache.clear();
+    }
+
+    pub fn set_line_height_ratio(&mut self, ratio: f32) {
+        self.engine.borrow_mut().set_line_height_ratio(ratio);
+        self.cache.clear();
+    }
+
     pub fn set_color(&mut self, color: Color) {
         if self.color != color {
             self.color = color;

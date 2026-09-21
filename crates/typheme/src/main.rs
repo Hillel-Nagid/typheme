@@ -28,10 +28,14 @@ static STARTUP_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock:
 
 mod document;
 mod lsp;
+mod prefs;
 mod shell;
 
 use document::Document;
 use lsp::LspClient;
+use prefs::{
+    EditorFont, Preferences, PreferencesDialog, PrefsSection, ThemePreference,
+};
 
 fn main() -> iced::Result {
     let mut args = std::env::args_os();
@@ -127,6 +131,8 @@ struct App {
     window_width: f32,
     split_drag: bool,
     drawer_drag: bool,
+    preferences: Preferences,
+    preferences_dialog: PreferencesDialog,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +278,10 @@ impl App {
             window_width: 1280.0,
             split_drag: false,
             drawer_drag: false,
+            preferences: Preferences::default(),
+            preferences_dialog: PreferencesDialog::default(),
         };
+        app.apply_preferences();
         if let Some(path) = app.document().path.clone() {
             app.record_recent(path);
         }
@@ -291,6 +300,15 @@ impl App {
                 let alt = modifiers.alt();
                 let shift = modifiers.shift();
                 return match key.as_ref() {
+                    Key::Named(Named::Escape) if self.document().find.open => {
+                        self.document_mut().find.open = false;
+                        self.sync_editor();
+                        Task::none()
+                    }
+                    Key::Named(Named::Escape) if self.preferences_dialog.open => {
+                        self.preferences_dialog.open = false;
+                        Task::none()
+                    }
                     Key::Named(Named::Escape) if self.command_palette => {
                         self.command_palette = false;
                         self.command_query.clear();
@@ -352,10 +370,27 @@ impl App {
                         Task::none()
                     }
                     Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("f") =>
+                    {
+                        return self.open_find(false);
+                    }
+                    Key::Character(value)
                         if command && !shift && !alt && value.eq_ignore_ascii_case("h") =>
                     {
-                        self.document_mut().find.open = true;
-                        Task::none()
+                        return self.open_find(true);
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value == "," =>
+                    {
+                        return self.open_preferences();
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("g") =>
+                    {
+                        return self.find_step(true);
+                    }
+                    Key::Named(Named::Enter) if self.document().find.open => {
+                        return self.find_step(!shift);
                     }
                     Key::Character(value)
                         if command && !shift && !alt && value.eq_ignore_ascii_case("n") =>
@@ -463,12 +498,12 @@ impl App {
                 self.toggle_focus();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleTheme)) => {
-                self.mode = match self.mode {
-                    Mode::Light => Mode::Dark,
-                    Mode::Dark => Mode::Light,
+                self.menu = None;
+                self.preferences.theme = match self.preferences.theme {
+                    ThemePreference::Light => ThemePreference::Dark,
+                    ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
                 };
-                self.editor
-                    .set_color(Palette::for_mode(self.mode).text_primary);
+                self.apply_theme_preference();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ChooseToolchain)) => {
                 return Task::perform(
@@ -501,14 +536,17 @@ impl App {
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomIn)) => {
                 self.preview_canvas.zoom_in();
+                self.preview_canvas.invalidate_layout();
                 return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomOut)) => {
                 self.preview_canvas.zoom_out();
+                self.preview_canvas.invalidate_layout();
                 return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomReset)) => {
                 self.preview_canvas.reset_zoom();
+                self.preview_canvas.invalidate_layout();
                 return self.ensure_preview_page_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PrevPage)) => {
@@ -535,18 +573,34 @@ impl App {
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::FindChanged(query))) => {
                 self.document_mut().update_find(query);
+                if let Some(range) = self.document().current_match() {
+                    self.document_mut().session.move_to(range.start, false);
+                    self.document_mut().session.move_to(range.end, true);
+                    self.sync_editor();
+                    return self.ensure_caret_visible();
+                }
                 self.sync_editor();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ReplaceChanged(value))) => {
                 self.document_mut().find.replacement = value;
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::FindNext)) => {
-                if let Some(range) = self.document_mut().next_match() {
+                return self.find_step(true);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::FindPrev)) => {
+                return self.find_step(false);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleFindCase)) => {
+                self.document_mut().find.case_sensitive =
+                    !self.document().find.case_sensitive;
+                let query = self.document().find.query.clone();
+                self.document_mut().update_find(query);
+                if let Some(range) = self.document().current_match() {
                     self.document_mut().session.move_to(range.start, false);
                     self.document_mut().session.move_to(range.end, true);
-                    self.sync_editor();
-                    return self.ensure_caret_visible();
                 }
+                self.sync_editor();
+                return self.ensure_caret_visible();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ReplaceCurrent)) => {
                 let replacement = self.document().find.replacement.clone();
@@ -592,7 +646,65 @@ impl App {
                 self.diagnostic_selected = 0;
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::JumpDiagnostic(offset))) => {
+                if let Some(index) = self
+                    .diagnostic_listing()
+                    .iter()
+                    .position(|row| row.offset == offset)
+                {
+                    self.diagnostic_selected = index;
+                }
                 return self.jump_diagnostic(offset);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::OpenPreferences)) => {
+                return self.open_preferences();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesSection(index))) => {
+                self.preferences_dialog.section = PrefsSection::ALL
+                    .get(index)
+                    .copied()
+                    .unwrap_or(PrefsSection::Editor);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesFont(index))) => {
+                self.preferences_dialog.draft.editor_font = EditorFont::ALL
+                    .get(index)
+                    .copied()
+                    .unwrap_or(EditorFont::SegoeUi);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesFontSize(value))) => {
+                self.preferences_dialog.font_size_text = value.clone();
+                if let Ok(size) = value.parse::<f32>() {
+                    self.preferences_dialog.draft.editor_font_size = size.clamp(10.0, 28.0);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleSpellcheck)) => {
+                self.preferences_dialog.draft.spellcheck =
+                    !self.preferences_dialog.draft.spellcheck;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleWordWrap)) => {
+                self.preferences_dialog.draft.word_wrap =
+                    !self.preferences_dialog.draft.word_wrap;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesTheme(index))) => {
+                self.preferences_dialog.draft.theme = match index {
+                    1 => ThemePreference::Light,
+                    2 => ThemePreference::Dark,
+                    _ => ThemePreference::System,
+                };
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesTypstPath(value))) => {
+                self.preferences_dialog.draft.typst_path_override = value;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleAutosave)) => {
+                self.preferences_dialog.draft.autosave =
+                    !self.preferences_dialog.draft.autosave;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesCancel)) => {
+                self.preferences_dialog.open = false;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesApply)) => {
+                self.preferences = self.preferences_dialog.draft.clone();
+                self.preferences_dialog.open = false;
+                self.apply_preferences();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::DiagnosticsDragStart)) => {
                 self.diagnostics_drag = Some((None, self.diagnostics_height));
@@ -976,7 +1088,7 @@ impl App {
                 }
             }
             EditorMessage::OpenFind => {
-                self.document_mut().find.open = true;
+                return self.open_find(false);
             }
             EditorMessage::Scrolled { .. } => {}
         }
@@ -1097,6 +1209,9 @@ impl App {
     }
 
     fn writing_check_task(&self) -> Task<Message> {
+        if !self.preferences.spellcheck {
+            return Task::none();
+        }
         let draft_id = self.document().draft_id.clone();
         let version = self.document().session.version();
         let text = self.document().session.buffer().as_text();
@@ -1118,6 +1233,9 @@ impl App {
     }
 
     fn autosave_task(&self) -> Task<Message> {
+        if !self.preferences.autosave {
+            return Task::none();
+        }
         let payload = self.document().draft_payload();
         let version = self.document().session.version();
         let id = payload.id.clone();
@@ -1324,20 +1442,37 @@ impl App {
         let text = self.document().session.buffer().as_text();
         let chars: Vec<char> = text.chars().collect();
         let offset = offset.min(chars.len());
-        let mut start = offset;
-        while start > 0 && chars[start - 1] != '\n' {
-            start -= 1;
-        }
-        let mut end = offset;
-        while end < chars.len() && chars[end] != '\n' {
-            end += 1;
-        }
-        self.document_mut().session.move_to(offset, false);
+        let range = self
+            .document()
+            .session
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.range.start == offset || diagnostic.range.contains(&offset))
+            .map(|diagnostic| {
+                let start = diagnostic.range.start.min(chars.len());
+                let end = diagnostic.range.end.min(chars.len()).max(start + 1);
+                start..end
+            })
+            .unwrap_or_else(|| {
+                let mut start = offset;
+                while start > 0 && chars[start - 1] != '\n' {
+                    start -= 1;
+                }
+                let mut end = offset;
+                while end < chars.len() && chars[end] != '\n' {
+                    end += 1;
+                }
+                start..end.max(start + 1)
+            });
+        self.document_mut().session.move_to(range.start, false);
+        self.document_mut().session.move_to(range.end, true);
         self.sync_editor();
-        self.editor.flash_range(Some((start, end.max(start + 1))));
+        self.editor.flash_range(Some((range.start, range.end)));
         let caret = self.document().session.selection().caret_offset();
-        self.document_mut().preview.follow_caret(caret);
-        self.sync_preview();
+        if !self.document().preview.mode.is_frozen() {
+            self.document_mut().preview.follow_caret(caret);
+            self.sync_preview();
+        }
         self.diagnostics_focused = false;
         Task::batch([
             self.ensure_caret_visible(),
@@ -1369,6 +1504,83 @@ impl App {
                 offset: row.offset,
             })
             .collect()
+    }
+
+    fn open_find(&mut self, replace: bool) -> Task<Message> {
+        self.document_mut().find.open = true;
+        if replace && self.document().find.replacement.is_empty() {
+            // Keep replacement empty; bar shows both fields.
+        }
+        let selected = self.document().session.selection().range();
+        if selected.start != selected.end {
+            let text = self.document().session.buffer().as_text();
+            let chars: Vec<char> = text.chars().collect();
+            if selected.end <= chars.len() {
+                let query: String = chars[selected.start..selected.end].iter().collect();
+                if !query.contains('\n') {
+                    self.document_mut().update_find(query);
+                }
+            }
+        }
+        self.sync_editor();
+        operation::focus(Id::new("typheme-find-input"))
+    }
+
+    fn open_preferences(&mut self) -> Task<Message> {
+        self.menu = None;
+        self.command_palette = false;
+        self.preferences_dialog.open_with(&self.preferences);
+        Task::none()
+    }
+
+    fn find_step(&mut self, forward: bool) -> Task<Message> {
+        if !self.document().find.open {
+            self.document_mut().find.open = true;
+        }
+        let range = if forward {
+            self.document_mut().next_match()
+        } else {
+            self.document_mut().prev_match()
+        };
+        let Some(range) = range else {
+            self.sync_editor();
+            return Task::none();
+        };
+        self.document_mut().session.move_to(range.start, false);
+        self.document_mut().session.move_to(range.end, true);
+        self.sync_editor();
+        self.ensure_caret_visible()
+    }
+
+    fn apply_theme_preference(&mut self) {
+        self.mode = match self.preferences.theme {
+            ThemePreference::Light => Mode::Light,
+            ThemePreference::Dark => Mode::Dark,
+            ThemePreference::System => {
+                // Session default: prefer light until an OS probe lands.
+                Mode::Light
+            }
+        };
+        self.editor
+            .set_color(Palette::for_mode(self.mode).text_primary);
+    }
+
+    fn apply_preferences(&mut self) {
+        self.apply_theme_preference();
+        self.editor
+            .set_font_family(self.preferences.editor_font.family_name());
+        self.editor
+            .set_font_size(self.preferences.editor_font_size);
+        self.editor
+            .set_line_height_ratio(self.preferences.line_height);
+        if self.preferences.preview_fit_width {
+            self.preview_canvas.reset_zoom();
+            self.preview_canvas.invalidate_layout();
+        }
+        if !self.preferences.spellcheck {
+            self.document_mut().spelling.clear();
+            self.sync_editor();
+        }
     }
 
     fn record_recent(&mut self, path: PathBuf) {
@@ -1411,10 +1623,11 @@ impl App {
             ChromeAction::Paste => {
                 self.update(Message::Ui(UiMessage::Editor(EditorMessage::Paste)))
             }
-            ChromeAction::Find | ChromeAction::Replace => {
-                self.document_mut().find.open = true;
-                Task::none()
-            }
+            ChromeAction::Find | ChromeAction::Replace => self.open_find(matches!(
+                action,
+                ChromeAction::Replace
+            )),
+            ChromeAction::Preferences => self.open_preferences(),
             ChromeAction::SelectAll => {
                 self.update(Message::Ui(UiMessage::Editor(EditorMessage::SelectAll)))
             }
@@ -1431,18 +1644,22 @@ impl App {
             ChromeAction::ToggleDiagnostics => self.toggle_diagnostics(),
             ChromeAction::ZoomIn => {
                 self.preview_canvas.zoom_in();
+                self.preview_canvas.invalidate_layout();
                 self.ensure_preview_page_visible()
             }
             ChromeAction::ZoomOut => {
                 self.preview_canvas.zoom_out();
+                self.preview_canvas.invalidate_layout();
                 self.ensure_preview_page_visible()
             }
             ChromeAction::ZoomFit => {
                 self.preview_canvas.reset_zoom();
+                self.preview_canvas.invalidate_layout();
                 self.ensure_preview_page_visible()
             }
             ChromeAction::ZoomActual => {
                 self.preview_canvas.zoom_actual_size();
+                self.preview_canvas.invalidate_layout();
                 self.ensure_preview_page_visible()
             }
             ChromeAction::ToggleFocus => {
@@ -1497,6 +1714,7 @@ impl App {
                 &find_state.replacement,
                 find_state.current,
                 find_state.matches.len(),
+                find_state.case_sensitive,
                 Palette::for_mode(self.mode),
             )
         });
@@ -1574,6 +1792,30 @@ impl App {
                 about: self.about,
                 split: self.split,
                 drawer_width: self.drawer_width,
+                preferences_open: self.preferences_dialog.open,
+                preferences_section: PrefsSection::ALL
+                    .iter()
+                    .position(|section| *section == self.preferences_dialog.section)
+                    .unwrap_or(0),
+                preferences_font: EditorFont::ALL
+                    .iter()
+                    .position(|font| *font == self.preferences_dialog.draft.editor_font)
+                    .unwrap_or(0),
+                preferences_font_size: self.preferences_dialog.font_size_text.clone(),
+                preferences_spellcheck: self.preferences_dialog.draft.spellcheck,
+                preferences_word_wrap: self.preferences_dialog.draft.word_wrap,
+                preferences_theme: match self.preferences_dialog.draft.theme {
+                    ThemePreference::System => 0,
+                    ThemePreference::Light => 1,
+                    ThemePreference::Dark => 2,
+                },
+                preferences_typst_path: self
+                    .preferences_dialog
+                    .draft
+                    .typst_path_override
+                    .clone(),
+                preferences_autosave: self.preferences_dialog.draft.autosave,
+                find_case_sensitive: self.document().find.case_sensitive,
             },
             self.editor.view(),
             self.preview_canvas.view(),

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use typheme_editor::{
-    DocumentSettings, Session, SpellingIssue, StructureIndex, parse_modeline, spellcheck,
+    DocumentSettings, Session, SpellingIssue, StructureIndex, parse_modeline,
 };
 use typheme_preview::PreviewState;
 use typheme_typst::AssetFile;
@@ -50,7 +50,8 @@ impl Document {
             find: FindState::default(),
             settings: parse_modeline(text),
             structure: StructureIndex::parse(text),
-            spelling: spellcheck(text).1,
+            // Spellcheck stays off until Preferences enables it.
+            spelling: Vec::new(),
             assets: Vec::new(),
         }
     }
@@ -91,10 +92,14 @@ impl Document {
 
     pub fn update_find(&mut self, query: String) {
         self.find.query = query;
-        self.find.matches = self.session.buffer().find_all(&self.find.query);
+        self.recompute_find_matches();
+        let caret = self.session.selection().caret_offset();
         self.find.current = self
             .find
-            .current
+            .matches
+            .iter()
+            .position(|range| range.end > caret)
+            .unwrap_or(0)
             .min(self.find.matches.len().saturating_sub(1));
     }
 
@@ -104,12 +109,28 @@ impl Document {
         self.structure = StructureIndex::parse(&text);
     }
 
+    pub fn current_match(&self) -> Option<Range<usize>> {
+        self.find.matches.get(self.find.current).cloned()
+    }
+
     pub fn next_match(&mut self) -> Option<Range<usize>> {
         if self.find.matches.is_empty() {
             return None;
         }
         self.find.current = (self.find.current + 1) % self.find.matches.len();
-        Some(self.find.matches[self.find.current].clone())
+        self.find.matches.get(self.find.current).cloned()
+    }
+
+    pub fn prev_match(&mut self) -> Option<Range<usize>> {
+        if self.find.matches.is_empty() {
+            return None;
+        }
+        self.find.current = if self.find.current == 0 {
+            self.find.matches.len() - 1
+        } else {
+            self.find.current - 1
+        };
+        self.find.matches.get(self.find.current).cloned()
     }
 
     pub fn replace_current(&mut self, replacement: &str) -> bool {
@@ -122,6 +143,21 @@ impl Document {
         let query = self.find.query.clone();
         self.update_find(query);
         true
+    }
+
+    fn recompute_find_matches(&mut self) {
+        if self.find.query.is_empty() {
+            self.find.matches.clear();
+            self.find.current = 0;
+            return;
+        }
+        self.find.matches = if self.find.case_sensitive {
+            self.session.buffer().find_all(&self.find.query)
+        } else {
+            self.session
+                .buffer()
+                .find_all_case_insensitive(&self.find.query)
+        };
     }
 
     pub fn draft_payload(&self) -> DraftPayload {
@@ -190,6 +226,7 @@ pub struct FindState {
     pub replacement: String,
     pub matches: Vec<Range<usize>>,
     pub current: usize,
+    pub case_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +351,23 @@ mod tests {
         assert_eq!(document.find.matches, vec![0..4, 11..15]);
         assert!(document.replace_current("עברית"));
         assert_eq!(document.session.buffer().as_text(), "עברית hello שלום");
+    }
+
+    #[test]
+    fn find_next_and_prev_wrap_and_select_current_first() {
+        let mut document = Document::from_text("one two one", None);
+        document.update_find("one".into());
+        assert_eq!(document.current_match(), Some(0..3));
+        assert_eq!(document.next_match(), Some(8..11));
+        assert_eq!(document.next_match(), Some(0..3));
+        assert_eq!(document.prev_match(), Some(8..11));
+    }
+
+    #[test]
+    fn find_is_case_insensitive_by_default() {
+        let mut document = Document::from_text("Hello HELLO hello", None);
+        document.update_find("hello".into());
+        assert_eq!(document.find.matches.len(), 3);
     }
 
     #[test]
