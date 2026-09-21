@@ -90,15 +90,8 @@ pub struct EditorCanvas {
     scroll_offset_y: Cell<f32>,
     viewport_height: Cell<f32>,
     vertical_goal_x: Cell<Option<f32>>,
-    /// Reused across hit-test / caret / selection paints within a frame.
-    shaped: RefCell<Option<CachedShape>>,
-}
-
-struct CachedShape {
-    text: String,
-    width: f32,
-    font_size: f32,
-    doc: ShapedDoc,
+    keyboard_enabled: Cell<bool>,
+    flash: Cell<Option<(usize, usize)>>,
 }
 
 impl EditorCanvas {
@@ -117,7 +110,8 @@ impl EditorCanvas {
             scroll_offset_y: Cell::new(0.0),
             viewport_height: Cell::new(600.0),
             vertical_goal_x: Cell::new(None),
-            shaped: RefCell::new(None),
+            keyboard_enabled: Cell::new(true),
+            flash: Cell::new(None),
         }
     }
 
@@ -133,7 +127,6 @@ impl EditorCanvas {
         if self.text != text {
             self.text = text;
             self.cache.clear();
-            self.shaped.borrow_mut().take();
         }
         self.selection = selection;
         self.diagnostics.clear();
@@ -142,6 +135,15 @@ impl EditorCanvas {
         self.spelling_issues.extend_from_slice(spelling_issues);
         self.find_matches.clear();
         self.find_matches.extend_from_slice(find_matches);
+    }
+
+    pub fn set_keyboard_enabled(&self, enabled: bool) {
+        self.keyboard_enabled.set(enabled);
+    }
+
+    pub fn flash_range(&self, range: Option<(usize, usize)>) {
+        self.flash.set(range);
+        self.cache.clear();
     }
 
     pub fn set_color(&mut self, color: Color) {
@@ -188,19 +190,24 @@ impl EditorCanvas {
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| doc.move_visual(caret, direction))
+        let doc =
+            self.engine
+                .borrow_mut()
+                .shape_around(&self.text, width, self.font_size, caret.offset);
+        doc.move_visual(caret, direction)
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| {
-            let x = self
-                .vertical_goal_x
-                .get()
-                .unwrap_or_else(|| doc.caret_rect(caret).x);
-            self.vertical_goal_x.set(Some(x));
-            doc.move_vertical_at(caret, lines, x)
-        })
+        let x = self.vertical_goal_x.get().unwrap_or_else(|| {
+            self.engine
+                .borrow_mut()
+                .caret_x(&self.text, width, self.font_size, caret)
+        });
+        self.vertical_goal_x.set(Some(x));
+        self.engine
+            .borrow_mut()
+            .vertical_move(&self.text, width, self.font_size, caret, lines, x)
     }
 
     /// If the caret is outside the visible viewport, returns the absolute Y
@@ -222,40 +229,22 @@ impl EditorCanvas {
     }
 
     fn content_height(&self) -> f32 {
-        let width = self.last_width.get().max(1.0);
-        self.with_shaped(width, |doc| {
-            doc.lines
-                .last()
-                .map(|line| line.top + line.height)
-                .unwrap_or(doc.line_height)
-                .max(doc.line_height)
-        })
+        self.engine
+            .borrow()
+            .estimated_height(&self.text, self.font_size)
+            .max(self.font_size * 1.4)
     }
 
     fn with_shaped<R>(&self, width: f32, f: impl FnOnce(&ShapedDoc) -> R) -> R {
-        let width = width.max(1.0);
-        {
-            let cache = self.shaped.borrow();
-            if let Some(cached) = cache.as_ref()
-                && cached.text == self.text
-                && (cached.width - width).abs() < 0.5
-                && (cached.font_size - self.font_size).abs() < 0.01
-            {
-                return f(&cached.doc);
-            }
-        }
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, width, self.font_size);
-        let mut cache = self.shaped.borrow_mut();
-        *cache = Some(CachedShape {
-            text: self.text.clone(),
-            width,
-            font_size: self.font_size,
-            doc,
-        });
-        f(&cache.as_ref().unwrap().doc)
+        let doc = self.engine.borrow_mut().shape_viewport(
+            &self.text,
+            width.max(1.0),
+            self.font_size,
+            self.scroll_offset_y.get(),
+            self.viewport_height.get(),
+            Some(self.selection.head_caret().offset),
+        );
+        f(&doc)
     }
 
     fn hit_test(&self, point: Point, width: f32) -> Caret {
@@ -326,6 +315,21 @@ impl EditorCanvas {
                 Point::new(rect.x, rect.y),
                 Size::new(rect.width, rect.height),
                 Color::from_rgba(0.95, 0.70, 0.18, 0.20),
+            );
+        }
+        frame.into_geometry()
+    }
+
+    fn paint_flash(&self, renderer: &Renderer, bounds: Rectangle, range: Range<usize>) -> Geometry {
+        let rects = self.with_shaped(bounds.width.max(1.0), |doc| {
+            doc.selection_rects(Selection::new(range.start, range.end))
+        });
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for rect in rects {
+            frame.fill_rectangle(
+                Point::new(rect.x, rect.y),
+                Size::new(rect.width.max(8.0), rect.height),
+                Color::from_rgba(0.06, 0.36, 0.38, 0.18),
             );
         }
         frame.into_geometry()
@@ -509,7 +513,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 modifiers,
                 text,
                 ..
-            }) if state.focused => {
+            }) if state.focused && self.keyboard_enabled.get() => {
                 let extend = modifiers.shift();
                 let command = modifiers.command();
                 if !matches!(
@@ -632,7 +636,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 }
             }
             canvas::Event::InputMethod(iced::advanced::input_method::Event::Commit(text))
-                if state.focused =>
+                if state.focused && self.keyboard_enabled.get() =>
             {
                 publish(Message::Insert(text.clone()))
             }
@@ -662,6 +666,11 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         }
         if !self.spelling_issues.is_empty() {
             layers.push(self.paint_spelling(renderer, bounds));
+        }
+        if let Some((start, end)) = self.flash.get()
+            && end > start
+        {
+            layers.push(self.paint_flash(renderer, bounds, start..end));
         }
         if state.focused && !self.selection.has_range() {
             layers.push(self.paint_caret(renderer, bounds));

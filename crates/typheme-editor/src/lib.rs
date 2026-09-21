@@ -12,7 +12,7 @@ mod typst_isolate;
 mod writing;
 
 pub use buffer::Buffer;
-pub use diagnostic::{Diagnostic, DiagnosticSeverity};
+pub use diagnostic::{Diagnostic, DiagnosticSeverity, ListedDiagnostic, list_diagnostics};
 pub use layout::{
     LayoutEngine, LayoutProblem, ProblemKind, RasterPixmap, ShapedDoc, ShapedGlyph, ShapedLine,
     TextRect, VisualDirection,

@@ -1,5 +1,5 @@
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, text, text_input,
+    button, column, container, mouse_area, row, scrollable, space, stack, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Shadow, Vector};
 
@@ -8,8 +8,7 @@ use typheme_preview::FollowMode;
 use crate::Message as AppMessage;
 use crate::tokens::{
     FONT_SIZE_UI, Palette, RADIUS_CONTROL, RADIUS_PAGE, SIZE_PREVIEW_HEADER, SIZE_STATUS,
-    SIZE_TABSTRIP, SIZE_TOPBAR, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET, SPLIT_EDITOR,
-    SPLIT_PREVIEW,
+    SIZE_TABSTRIP, SPACE_EDITOR_PADDING, SPACE_WINDOW_INSET,
 };
 
 #[derive(Debug, Clone)]
@@ -45,6 +44,77 @@ pub enum Message {
     FindNext,
     ReplaceCurrent,
     CloseFind,
+    Menu(MenuId),
+    CloseMenu,
+    MenuAction(Action),
+    ToggleDiagnostics,
+    CloseDiagnostics,
+    DiagnosticFilter(String),
+    JumpDiagnostic(usize),
+    DiagnosticsDragStart,
+    DiagnosticsDrag(f32),
+    DiagnosticsDragEnd,
+    SplitDragStart,
+    SplitDrag(f32),
+    SplitDragEnd,
+    DrawerEdgeStart,
+    DrawerEdge(f32),
+    DrawerEdgeEnd,
+    CommandQuery(String),
+    ToggleCommandPalette,
+    CloseCommandPalette,
+    RunPalette,
+    DismissAbout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuId {
+    File,
+    Edit,
+    View,
+    Document,
+    Help,
+    Recent,
+    Zoom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    New,
+    Open,
+    OpenRecent(usize),
+    Save,
+    SaveAs,
+    ExportPdf,
+    Exit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Find,
+    Replace,
+    SelectAll,
+    TogglePreview,
+    ToggleOutline,
+    ToggleLabels,
+    ToggleDiagnostics,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomActual,
+    ToggleFocus,
+    InsertSymbol,
+    TypstDocs,
+    About,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagRow {
+    pub error: bool,
+    pub message: String,
+    pub location: String,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +139,21 @@ pub struct Chrome {
     pub symbol_picker: bool,
     pub symbol_query: String,
     pub focus_mode: bool,
+    pub document_title: String,
+    pub menu: Option<MenuId>,
+    pub recent: Vec<String>,
+    pub command_palette: bool,
+    pub command_query: String,
+    pub diagnostics_open: bool,
+    pub diagnostics_height: f32,
+    pub diagnostic_rows: Vec<DiagRow>,
+    pub diagnostic_filter: String,
+    pub diagnostic_selected: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub about: bool,
+    pub split: f32,
+    pub drawer_width: f32,
 }
 
 pub fn view<'a>(
@@ -82,7 +167,15 @@ pub fn view<'a>(
     let editor: Element<'_, AppMessage> = if let Some(mode) = chrome.drawer {
         row![
             structure_drawer(&chrome, mode),
-            hairline(p),
+            mouse_area(
+                container(space::vertical())
+                    .width(6)
+                    .height(Fill)
+                    .style(move |_| fill(p.hairline)),
+            )
+            .on_press(AppMessage::Chrome(Message::DrawerEdgeStart))
+            .on_move(|point| AppMessage::Chrome(Message::DrawerEdge(point.x)))
+            .on_release(AppMessage::Chrome(Message::DrawerEdgeEnd)),
             editor_pane(editor, p).width(Fill),
         ]
         .height(Fill)
@@ -91,28 +184,52 @@ pub fn view<'a>(
         editor_pane(editor, p).width(Fill).into()
     };
 
+    let editor_share = (chrome.split * 100.0).round().clamp(28.0, 72.0) as u16;
+    let preview_share = 100 - editor_share;
+    let splitter = mouse_area(
+        container(space::vertical())
+            .width(6)
+            .height(Fill)
+            .style(move |_| fill(p.hairline)),
+    )
+    .on_press(AppMessage::Chrome(Message::SplitDragStart))
+    .on_move(|point| AppMessage::Chrome(Message::SplitDrag(point.x)))
+    .on_release(AppMessage::Chrome(Message::SplitDragEnd));
     let body: Element<'_, AppMessage> = if chrome.preview_visible {
         row![
-            container(editor).width(Length::FillPortion(SPLIT_EDITOR)),
-            hairline(p),
-            preview_pane(&chrome, preview).width(Length::FillPortion(SPLIT_PREVIEW)),
+            container(editor).width(Length::FillPortion(editor_share)),
+            splitter,
+            preview_pane(&chrome, preview).width(Length::FillPortion(preview_share)),
         ]
         .height(Fill)
         .into()
     } else {
         row![editor].height(Fill).into()
     };
+    let body = if chrome.diagnostics_open && !chrome.focus_mode {
+        column![body, diagnostics_drawer(&chrome)]
+            .height(Fill)
+            .into()
+    } else {
+        body
+    };
 
     let mut layout = if chrome.focus_mode {
         column![]
     } else {
-        column![title_bar(&chrome), tab_strip(&chrome)]
+        column![menu_bar(&chrome), tab_strip(&chrome)]
     };
     if let Some(find) = find {
         layout = layout.push(find);
     }
     if chrome.symbol_picker {
         layout = layout.push(symbol_picker(&chrome));
+    }
+    if chrome.command_palette {
+        layout = layout.push(command_palette(&chrome));
+    }
+    if chrome.about {
+        layout = layout.push(about_bar(p));
     }
     layout = layout.push(
         container(body)
@@ -125,11 +242,24 @@ pub fn view<'a>(
         layout = layout.push(status_line(&chrome));
     }
 
-    container(layout.width(Fill).height(Fill))
+    let shell = container(layout.width(Fill).height(Fill))
         .width(Fill)
         .height(Fill)
-        .style(move |_| fill(p.desk))
+        .style(move |_| fill(p.desk));
+
+    if let Some(menu) = chrome.menu {
+        stack![
+            shell,
+            mouse_area(space::horizontal().width(Fill).height(Fill))
+                .on_press(AppMessage::Chrome(Message::CloseMenu)),
+            menu_popup(&chrome, menu),
+        ]
+        .width(Fill)
+        .height(Fill)
         .into()
+    } else {
+        shell.into()
+    }
 }
 
 pub fn find_bar<'a>(
@@ -208,49 +338,6 @@ fn symbol_picker(chrome: &Chrome) -> Element<'static, AppMessage> {
         .width(Fill)
         .style(move |_| fill(p.desk_elevated))
         .into()
-}
-
-fn title_bar(chrome: &Chrome) -> Element<'static, AppMessage> {
-    let p = chrome.palette;
-    let preview_label = if chrome.preview_visible {
-        "Preview"
-    } else {
-        "Preview off"
-    };
-
-    container(
-        row![
-            mouse_area(
-                container(text("Typheme").size(FONT_SIZE_UI).color(p.text_primary))
-                    .width(Fill)
-                    .height(SIZE_TOPBAR)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(AppMessage::Chrome(Message::DragWindow)),
-            ghost_button("New", Message::NewDocument, p),
-            ghost_button("Open", Message::OpenDocument, p),
-            ghost_button("Save", Message::SaveDocument, p),
-            ghost_button("Save As", Message::SaveDocumentAs, p),
-            ghost_button("Export PDF", Message::ExportPdf, p),
-            ghost_button("Outline", Message::ToggleOutline, p),
-            ghost_button("Labels", Message::ToggleLabels, p),
-            ghost_button("Symbols", Message::ToggleSymbols, p),
-            ghost_button("Focus", Message::ToggleFocus, p),
-            ghost_button("Theme", Message::ToggleTheme, p),
-            ghost_button("Typst…", Message::ChooseToolchain, p),
-            ghost_button(preview_label, Message::TogglePreview, p),
-            ghost_button("—", Message::MinimizeWindow, p),
-            ghost_button("□", Message::ToggleMaximizeWindow, p),
-            ghost_button("×", Message::CloseWindow, p),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12)
-        .padding([0, 16]),
-    )
-    .width(Fill)
-    .height(SIZE_TOPBAR)
-    .style(move |_| fill(p.desk))
-    .into()
 }
 
 fn tab_strip(chrome: &Chrome) -> Element<'static, AppMessage> {
@@ -367,7 +454,7 @@ fn structure_drawer(chrome: &Chrome, mode: DrawerMode) -> Element<'static, AppMe
         }
     }
     container(scrollable(content).height(Fill))
-        .width(220)
+        .width(chrome.drawer_width)
         .height(Fill)
         .padding(10)
         .style(move |_| fill(p.desk_elevated))
@@ -454,21 +541,474 @@ fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
 
 fn status_line(chrome: &Chrome) -> Element<'static, AppMessage> {
     let p = chrome.palette;
+    let chip = diagnostic_chip(chrome);
     container(
         row![
             text(chrome.status.clone())
                 .size(FONT_SIZE_UI)
                 .color(p.text_secondary),
             space::horizontal(),
+            chip,
             text("LF").size(FONT_SIZE_UI).color(p.text_mute),
         ]
         .align_y(Alignment::Center)
+        .spacing(12)
         .padding([0, 16]),
     )
     .width(Fill)
     .height(SIZE_STATUS)
     .style(move |_| fill(p.desk_elevated))
     .into()
+}
+
+fn diagnostic_chip(chrome: &Chrome) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let label = if chrome.error_count == 0 && chrome.warning_count == 0 {
+        "0 issues".to_owned()
+    } else if chrome.error_count == 0 {
+        format!(
+            "{} warning{}",
+            chrome.warning_count,
+            if chrome.warning_count == 1 { "" } else { "s" }
+        )
+    } else if chrome.warning_count == 0 {
+        format!(
+            "{} error{}",
+            chrome.error_count,
+            if chrome.error_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{} error{} · {} warning{}",
+            chrome.error_count,
+            if chrome.error_count == 1 { "" } else { "s" },
+            chrome.warning_count,
+            if chrome.warning_count == 1 { "" } else { "s" }
+        )
+    };
+    let color = if chrome.error_count > 0 {
+        p.danger
+    } else if chrome.warning_count > 0 {
+        p.frozen
+    } else {
+        p.text_mute
+    };
+    button(text(label).size(FONT_SIZE_UI).color(color))
+        .on_press(AppMessage::Chrome(Message::ToggleDiagnostics))
+        .padding([2, 8])
+        .style(move |_, _| button::Style {
+            background: None,
+            text_color: color,
+            border: Border::default(),
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn menu_bar(chrome: &Chrome) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let menus = [
+        (MenuId::File, "File"),
+        (MenuId::Edit, "Edit"),
+        (MenuId::View, "View"),
+        (MenuId::Document, "Document"),
+        (MenuId::Help, "Help"),
+    ];
+    let mut row = row![].spacing(2).align_y(Alignment::Center).padding([0, 8]);
+    for (id, label) in menus {
+        let active = chrome.menu == Some(id);
+        row = row.push(
+            button(text(label).size(FONT_SIZE_UI).color(p.text_primary))
+                .on_press(AppMessage::Chrome(Message::Menu(id)))
+                .padding([3, 10])
+                .style(move |_, status| {
+                    let hovered = active || matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: hovered.then_some(Background::Color(p.paper_editor)),
+                        text_color: p.text_primary,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                }),
+        );
+    }
+    container(row)
+        .width(Fill)
+        .height(28.0)
+        .style(move |_| fill(p.paper_preview))
+        .into()
+}
+
+fn menu_popup(chrome: &Chrome, menu: MenuId) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let (x, items) = menu_items(chrome, menu);
+    let mut column = column![].spacing(1).padding(6);
+    for item in items {
+        column = column.push(menu_item(item, p));
+    }
+    container(
+        row![
+            space::horizontal().width(x),
+            container(column)
+                .width(240)
+                .style(move |_| paper(p.paper_preview, p.hairline, 4.0)),
+        ]
+        .padding(iced::Padding {
+            top: 28.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }),
+    )
+    .into()
+}
+
+struct MenuEntry {
+    label: String,
+    shortcut: &'static str,
+    message: Message,
+    enabled: bool,
+}
+
+fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
+    let entry = |label: &str, shortcut: &'static str, message: Message| MenuEntry {
+        label: label.to_owned(),
+        shortcut,
+        message,
+        enabled: true,
+    };
+    match menu {
+        MenuId::File => (
+            8.0,
+            vec![
+                entry("New", "Ctrl+N", Message::MenuAction(Action::New)),
+                entry("Open", "Ctrl+O", Message::MenuAction(Action::Open)),
+                entry("Open Recent", "", Message::Menu(MenuId::Recent)),
+                entry("Save", "Ctrl+S", Message::MenuAction(Action::Save)),
+                entry("Save As", "Ctrl+Alt+S", Message::MenuAction(Action::SaveAs)),
+                entry("Export PDF", "", Message::MenuAction(Action::ExportPdf)),
+                entry("Exit", "", Message::MenuAction(Action::Exit)),
+            ],
+        ),
+        MenuId::Recent => {
+            let mut items = if chrome.recent.is_empty() {
+                vec![MenuEntry {
+                    label: "No recent files".into(),
+                    shortcut: "",
+                    message: Message::CloseMenu,
+                    enabled: false,
+                }]
+            } else {
+                chrome
+                    .recent
+                    .iter()
+                    .take(8)
+                    .enumerate()
+                    .map(|(index, path)| MenuEntry {
+                        label: path.clone(),
+                        shortcut: "",
+                        message: Message::MenuAction(Action::OpenRecent(index)),
+                        enabled: true,
+                    })
+                    .collect()
+            };
+            items.insert(0, entry("Back", "", Message::Menu(MenuId::File)));
+            (180.0, items)
+        }
+        MenuId::Edit => (
+            58.0,
+            vec![
+                entry("Undo", "Ctrl+Z", Message::MenuAction(Action::Undo)),
+                entry("Redo", "Ctrl+Y", Message::MenuAction(Action::Redo)),
+                entry("Cut", "Ctrl+X", Message::MenuAction(Action::Cut)),
+                entry("Copy", "Ctrl+C", Message::MenuAction(Action::Copy)),
+                entry("Paste", "Ctrl+V", Message::MenuAction(Action::Paste)),
+                entry("Find", "Ctrl+F", Message::MenuAction(Action::Find)),
+                entry("Replace", "Ctrl+H", Message::MenuAction(Action::Replace)),
+                entry(
+                    "Select All",
+                    "Ctrl+A",
+                    Message::MenuAction(Action::SelectAll),
+                ),
+            ],
+        ),
+        MenuId::View => (
+            108.0,
+            vec![
+                entry(
+                    "Preview",
+                    "Ctrl+P",
+                    Message::MenuAction(Action::TogglePreview),
+                ),
+                entry("Outline", "", Message::MenuAction(Action::ToggleOutline)),
+                entry(
+                    "Labels",
+                    "Ctrl+Shift+L",
+                    Message::MenuAction(Action::ToggleLabels),
+                ),
+                entry(
+                    "Diagnostics",
+                    "Ctrl+Shift+M",
+                    Message::MenuAction(Action::ToggleDiagnostics),
+                ),
+                entry("Zoom", "", Message::Menu(MenuId::Zoom)),
+                entry(
+                    "Focus mode",
+                    "Ctrl+Shift+F",
+                    Message::MenuAction(Action::ToggleFocus),
+                ),
+            ],
+        ),
+        MenuId::Zoom => (
+            280.0,
+            vec![
+                entry("Back", "", Message::Menu(MenuId::View)),
+                entry("Fit width", "Ctrl+0", Message::MenuAction(Action::ZoomFit)),
+                entry("Zoom in", "Ctrl+=", Message::MenuAction(Action::ZoomIn)),
+                entry("Zoom out", "Ctrl+-", Message::MenuAction(Action::ZoomOut)),
+                entry("Actual size", "", Message::MenuAction(Action::ZoomActual)),
+            ],
+        ),
+        MenuId::Document => (
+            168.0,
+            vec![entry(
+                "Insert symbol…",
+                "Ctrl+Shift+P",
+                Message::MenuAction(Action::InsertSymbol),
+            )],
+        ),
+        MenuId::Help => (
+            250.0,
+            vec![
+                entry("Typst docs", "", Message::MenuAction(Action::TypstDocs)),
+                entry("Choose Typst…", "", Message::ChooseToolchain),
+                entry("Theme", "", Message::ToggleTheme),
+                entry("About Typheme", "", Message::MenuAction(Action::About)),
+            ],
+        ),
+    }
+}
+
+fn menu_item(item: MenuEntry, p: Palette) -> Element<'static, AppMessage> {
+    let color = if item.enabled {
+        p.text_primary
+    } else {
+        p.text_mute
+    };
+    let enabled = item.enabled;
+    let label = row![
+        text(item.label).size(FONT_SIZE_UI).color(color),
+        space::horizontal(),
+        text(item.shortcut).size(FONT_SIZE_UI).color(p.text_mute),
+    ]
+    .align_y(Alignment::Center);
+    let mut control = button(label)
+        .width(Fill)
+        .padding([4, 8])
+        .style(move |_, status| {
+            let hovered = enabled && matches!(status, button::Status::Hovered);
+            button::Style {
+                background: hovered.then_some(Background::Color(p.desk)),
+                text_color: color,
+                border: Border::default(),
+                ..button::Style::default()
+            }
+        });
+    if enabled {
+        control = control.on_press(AppMessage::Chrome(item.message));
+    }
+    control.into()
+}
+
+fn command_palette(chrome: &Chrome) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let query = chrome.command_query.to_lowercase();
+    let mut list = column![].spacing(2);
+    for (label, action) in command_catalog() {
+        if !query.is_empty() && !label.to_lowercase().contains(&query) {
+            continue;
+        }
+        list = list.push(ghost_button_owned(
+            label.to_owned(),
+            Message::MenuAction(action),
+            p,
+        ));
+    }
+    container(
+        column![
+            row![
+                text_input("Toggle Diagnostics, Find, …", &chrome.command_query)
+                    .id("typheme-command-palette")
+                    .on_input(|value| AppMessage::Chrome(Message::CommandQuery(value)))
+                    .on_submit(AppMessage::Chrome(Message::RunPalette))
+                    .padding([5, 8]),
+                ghost_button("×", Message::CloseCommandPalette, p),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            scrollable(list).height(160),
+        ]
+        .spacing(6)
+        .padding([8, 16]),
+    )
+    .width(Fill)
+    .style(move |_| fill(p.desk_elevated))
+    .into()
+}
+
+pub fn first_command(query: &str) -> Option<Action> {
+    let query = query.to_lowercase();
+    command_catalog().into_iter().find_map(|(label, action)| {
+        (query.is_empty() || label.to_lowercase().contains(&query)).then_some(action)
+    })
+}
+
+fn command_catalog() -> Vec<(&'static str, Action)> {
+    vec![
+        ("Toggle Diagnostics", Action::ToggleDiagnostics),
+        ("New", Action::New),
+        ("Open", Action::Open),
+        ("Save", Action::Save),
+        ("Save As", Action::SaveAs),
+        ("Export PDF", Action::ExportPdf),
+        ("Undo", Action::Undo),
+        ("Redo", Action::Redo),
+        ("Find", Action::Find),
+        ("Replace", Action::Replace),
+        ("Preview", Action::TogglePreview),
+        ("Outline", Action::ToggleOutline),
+        ("Labels", Action::ToggleLabels),
+        ("Focus mode", Action::ToggleFocus),
+        ("Fit width", Action::ZoomFit),
+        ("Zoom in", Action::ZoomIn),
+        ("Zoom out", Action::ZoomOut),
+        ("Actual size", Action::ZoomActual),
+        ("Insert symbol", Action::InsertSymbol),
+        ("Typst docs", Action::TypstDocs),
+        ("About Typheme", Action::About),
+    ]
+}
+
+fn about_bar(p: Palette) -> Element<'static, AppMessage> {
+    container(
+        row![
+            text("Typheme — Typst writing environment")
+                .size(FONT_SIZE_UI)
+                .color(p.text_primary),
+            space::horizontal(),
+            ghost_button("×", Message::DismissAbout, p),
+        ]
+        .align_y(Alignment::Center)
+        .padding([6, 16]),
+    )
+    .width(Fill)
+    .style(move |_| fill(p.desk_elevated))
+    .into()
+}
+
+fn diagnostics_drawer(chrome: &Chrome) -> Element<'static, AppMessage> {
+    let p = chrome.palette;
+    let errors = chrome.error_count;
+    let warnings = chrome.warning_count;
+    let summary = format!(
+        "{errors} error{} · {warnings} warning{}",
+        if errors == 1 { "" } else { "s" },
+        if warnings == 1 { "" } else { "s" }
+    );
+    let query = chrome.diagnostic_filter.to_lowercase();
+    let filtered: Vec<(usize, &DiagRow)> = chrome
+        .diagnostic_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            query.is_empty()
+                || row.message.to_lowercase().contains(&query)
+                || row.location.to_lowercase().contains(&query)
+        })
+        .collect();
+    let window = 16usize;
+    let start = chrome
+        .diagnostic_selected
+        .saturating_sub(4)
+        .min(filtered.len().saturating_sub(window));
+    let visible = filtered.iter().skip(start).take(window);
+    let mut rows = column![].spacing(1);
+    if filtered.is_empty() {
+        rows = rows.push(
+            column![
+                text("No diagnostics").size(FONT_SIZE_UI).color(p.text_mute),
+                text("Typst errors and warnings will show here.")
+                    .size(FONT_SIZE_UI)
+                    .color(p.text_faint),
+            ]
+            .spacing(4)
+            .padding([8, 4]),
+        );
+    }
+    for (index, row) in visible {
+        let selected = *index == chrome.diagnostic_selected;
+        let severity = if row.error { "error" } else { "warning" };
+        let color = if row.error { p.danger } else { p.frozen };
+        rows = rows.push(
+            button(
+                row![
+                    text(severity).size(FONT_SIZE_UI).color(color).width(72),
+                    text(row.message.clone())
+                        .size(FONT_SIZE_UI)
+                        .color(p.text_primary)
+                        .width(Fill),
+                    text(row.location.clone())
+                        .size(FONT_SIZE_UI)
+                        .color(p.accent),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+            )
+            .on_press(AppMessage::Chrome(Message::JumpDiagnostic(row.offset)))
+            .width(Fill)
+            .padding([4, 6])
+            .style(move |_, status| {
+                let hot = selected || matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: hot.then_some(Background::Color(p.desk)),
+                    text_color: p.text_primary,
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            }),
+        );
+    }
+    let mut header = column![
+        mouse_area(
+            container(space::horizontal())
+                .width(Fill)
+                .height(6)
+                .style(move |_| fill(p.hairline)),
+        )
+        .on_press(AppMessage::Chrome(Message::DiagnosticsDragStart))
+        .on_move(|point| AppMessage::Chrome(Message::DiagnosticsDrag(point.y)))
+        .on_release(AppMessage::Chrome(Message::DiagnosticsDragEnd)),
+        row![
+            text("Diagnostics").size(FONT_SIZE_UI).color(p.accent),
+            space::horizontal(),
+            text(summary).size(FONT_SIZE_UI).color(p.text_secondary),
+            ghost_button("×", Message::CloseDiagnostics, p),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4);
+    if chrome.diagnostic_rows.len() >= 12 {
+        header = header.push(
+            text_input("Filter diagnostics…", &chrome.diagnostic_filter)
+                .on_input(|value| AppMessage::Chrome(Message::DiagnosticFilter(value)))
+                .padding([4, 8]),
+        );
+    }
+    container(column![header, rows].spacing(6).padding(10))
+        .width(Fill)
+        .height(chrome.diagnostics_height)
+        .style(move |_| paper(p.paper_editor, p.hairline, RADIUS_PAGE))
+        .into()
 }
 
 fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a, AppMessage> {
@@ -529,13 +1069,6 @@ fn pill<'a>(
             ..button::Style::default()
         })
         .into()
-}
-
-fn hairline<'a>(p: Palette) -> container::Container<'a, AppMessage> {
-    container(space::vertical())
-        .width(1)
-        .height(Fill)
-        .style(move |_| fill(p.hairline))
 }
 
 fn fill(color: Color) -> container::Style {

@@ -10,6 +10,18 @@ pub struct LayoutEngine {
     font_system: FontSystem,
     buffer: Buffer,
     swash: SwashCache,
+    line_cache: Vec<Option<CachedSourceLine>>,
+    cache_width: f32,
+    cache_font: f32,
+    raster_key: u64,
+    raster_pixmap: Option<RasterPixmap>,
+    buffer_covers: Option<(usize, usize)>,
+}
+
+struct CachedSourceLine {
+    hash: u64,
+    height: f32,
+    lines: Vec<ShapedLine>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +29,7 @@ pub struct ShapedDoc {
     pub width: f32,
     pub font_size: f32,
     pub line_height: f32,
+    pub content_height: f32,
     pub lines: Vec<ShapedLine>,
 }
 
@@ -88,6 +101,12 @@ impl LayoutEngine {
             font_system,
             buffer,
             swash: SwashCache::new(),
+            line_cache: Vec::new(),
+            cache_width: 0.0,
+            cache_font: 0.0,
+            raster_key: 0,
+            raster_pixmap: None,
+            buffer_covers: None,
         }
     }
 
@@ -149,10 +168,15 @@ impl LayoutEngine {
             });
         }
 
+        let content_height = lines
+            .last()
+            .map(|line| line.top + line.height)
+            .unwrap_or(metrics.line_height);
         ShapedDoc {
             width,
             font_size,
             line_height: metrics.line_height,
+            content_height,
             lines,
         }
     }
@@ -204,8 +228,8 @@ impl LayoutEngine {
         }
     }
 
-    /// Rasterize only a vertical viewport while retaining document-space layout.
-    /// This keeps long documents off the synchronous keystroke paint path.
+    /// Rasterize only the visible source lines. Glyph caches make the next
+    /// scroll or edit reuse every line whose text did not change.
     pub fn rasterize_window(
         &mut self,
         text: &str,
@@ -215,25 +239,404 @@ impl LayoutEngine {
         font_size: f32,
         color: [u8; 4],
     ) -> RasterPixmap {
+        let width = width.max(1.0);
+        let font_size = font_size.max(1.0);
+        let metrics = Metrics::relative(font_size, 1.4);
+        self.sync_cache_key(width, font_size);
+        let lines = source_lines(text);
+        let (tops, _) = self.prefix_tops(&lines, text, metrics.line_height);
+        let range = visible_range(
+            &lines,
+            &tops,
+            self,
+            text,
+            window_y,
+            window_height,
+            metrics.line_height,
+        );
+        let key = range_key(&lines, text, range.clone(), width, font_size, color);
+        if self.raster_key == key
+            && let Some(pixmap) = &self.raster_pixmap
+        {
+            return pixmap.clone();
+        }
+        let origin = tops.get(range.start).copied().unwrap_or(0.0);
+        self.shape_batch(text, &lines, range, width, font_size, color, true);
+        let pixmap = self.draw_buffer(width, window_height, window_y, origin, color);
+        self.raster_key = key;
+        self.raster_pixmap = Some(pixmap.clone());
+        pixmap
+    }
+
+    /// Shape the visible window, plus the caret line when it is outside that window.
+    pub fn shape_viewport(
+        &mut self,
+        text: &str,
+        width: f32,
+        font_size: f32,
+        window_y: f32,
+        window_height: f32,
+        focus_char: Option<usize>,
+    ) -> ShapedDoc {
+        let width = width.max(1.0);
+        let font_size = font_size.max(1.0);
+        let metrics = Metrics::relative(font_size, 1.4);
+        self.sync_cache_key(width, font_size);
+        let lines = source_lines(text);
+        let color = [32, 32, 32, 255];
+        let (tops, _) = self.prefix_tops(&lines, text, metrics.line_height);
+        let visible = visible_range(
+            &lines,
+            &tops,
+            self,
+            text,
+            window_y,
+            window_height,
+            metrics.line_height,
+        );
+        self.shape_batch(
+            text,
+            &lines,
+            visible.clone(),
+            width,
+            font_size,
+            color,
+            false,
+        );
+        let focus = focus_char
+            .map(|offset| line_index_at(&lines, offset))
+            .filter(|index| !visible.contains(index));
+        if let Some(index) = focus {
+            let start = index.saturating_sub(1);
+            let end = (index + 2).min(lines.len());
+            self.shape_batch(text, &lines, start..end, width, font_size, color, false);
+        }
+        let (tops, content_height) = self.prefix_tops(&lines, text, metrics.line_height);
+        let mut shaped = Vec::new();
+        for index in visible {
+            self.push_cached_line(&mut shaped, index, tops.get(index).copied().unwrap_or(0.0));
+        }
+        if let Some(index) = focus {
+            self.push_cached_line(&mut shaped, index, tops.get(index).copied().unwrap_or(0.0));
+        }
+        ShapedDoc {
+            width,
+            font_size,
+            line_height: metrics.line_height,
+            content_height,
+            lines: shaped,
+        }
+    }
+
+    /// Vertical motion by source line, shaping only the destination line.
+    pub fn vertical_move(
+        &mut self,
+        text: &str,
+        width: f32,
+        font_size: f32,
+        caret: Caret,
+        delta_lines: i32,
+        preferred_x: f32,
+    ) -> Caret {
+        let lines = source_lines(text);
+        if lines.is_empty() {
+            return caret;
+        }
+        let current = line_index_at(&lines, caret.offset);
+        let target = (current as i32 + delta_lines).clamp(0, lines.len() as i32 - 1) as usize;
+        self.sync_cache_key(width.max(1.0), font_size.max(1.0));
+        self.shape_batch(
+            text,
+            &lines,
+            target..target + 1,
+            width.max(1.0),
+            font_size.max(1.0),
+            [32, 32, 32, 255],
+            false,
+        );
+        self.line_cache
+            .get(target)
+            .and_then(|entry| entry.as_ref())
+            .and_then(|entry| closest_stop(entry, preferred_x))
+            .unwrap_or(caret)
+    }
+
+    pub fn caret_x(&mut self, text: &str, width: f32, font_size: f32, caret: Caret) -> f32 {
+        let lines = source_lines(text);
+        if lines.is_empty() {
+            return 0.0;
+        }
+        let index = line_index_at(&lines, caret.offset);
+        self.sync_cache_key(width.max(1.0), font_size.max(1.0));
+        self.shape_batch(
+            text,
+            &lines,
+            index..index + 1,
+            width.max(1.0),
+            font_size.max(1.0),
+            [32, 32, 32, 255],
+            false,
+        );
+        self.line_cache
+            .get(index)
+            .and_then(|entry| entry.as_ref())
+            .and_then(|entry| {
+                entry.lines.iter().find_map(|line| {
+                    line.caret_stops(width)
+                        .into_iter()
+                        .find_map(|stop| (stop.caret.offset == caret.offset).then_some(stop.x))
+                })
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Document height from measured lines, with one default line for lines not yet shaped.
+    pub fn estimated_height(&self, text: &str, font_size: f32) -> f32 {
+        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        let lines = source_lines(text);
+        self.prefix_tops(&lines, text, metrics.line_height).1
+    }
+
+    fn sync_cache_key(&mut self, width: f32, font_size: f32) {
+        if (self.cache_width - width).abs() > 0.5 || (self.cache_font - font_size).abs() > 0.01 {
+            self.line_cache.clear();
+            self.raster_pixmap = None;
+            self.raster_key = 0;
+            self.buffer_covers = None;
+            self.cache_width = width;
+            self.cache_font = font_size;
+        }
+    }
+
+    fn prefix_tops(&self, lines: &[SourceLine], text: &str, default_h: f32) -> (Vec<f32>, f32) {
+        let mut tops = Vec::with_capacity(lines.len());
+        let mut y = 0.0;
+        for (index, line) in lines.iter().enumerate() {
+            tops.push(y);
+            let hash = hash_line(&text[line.byte_start..line.byte_end]);
+            let height = self
+                .line_cache
+                .get(index)
+                .and_then(|entry| entry.as_ref())
+                .filter(|entry| entry.hash == hash)
+                .map(|entry| entry.height)
+                .unwrap_or(default_h);
+            y += height.max(1.0);
+        }
+        if lines.is_empty() {
+            y = default_h;
+        }
+        (tops, y)
+    }
+
+    fn push_cached_line(&self, out: &mut Vec<ShapedLine>, index: usize, top: f32) {
+        let Some(entry) = self.line_cache.get(index).and_then(|entry| entry.as_ref()) else {
+            return;
+        };
+        for line in &entry.lines {
+            let mut line = line.clone();
+            line.top += top;
+            for glyph in &mut line.glyphs {
+                glyph.y += top;
+            }
+            out.push(line);
+        }
+    }
+
+    pub fn shape_around(
+        &mut self,
+        text: &str,
+        width: f32,
+        font_size: f32,
+        focus_char: usize,
+    ) -> ShapedDoc {
+        let width = width.max(1.0);
+        let font_size = font_size.max(1.0);
+        let metrics = Metrics::relative(font_size, 1.4);
+        self.sync_cache_key(width, font_size);
+        let lines = source_lines(text);
+        if lines.is_empty() {
+            return ShapedDoc {
+                width,
+                font_size,
+                line_height: metrics.line_height,
+                content_height: metrics.line_height,
+                lines: Vec::new(),
+            };
+        }
+        let index = line_index_at(&lines, focus_char);
+        let start = index.saturating_sub(1);
+        let end = (index + 2).min(lines.len());
+        self.shape_batch(
+            text,
+            &lines,
+            start..end,
+            width,
+            font_size,
+            [32, 32, 32, 255],
+            false,
+        );
+        let (tops, content_height) = self.prefix_tops(&lines, text, metrics.line_height);
+        let mut shaped = Vec::new();
+        for line_index in start..end {
+            self.push_cached_line(
+                &mut shaped,
+                line_index,
+                tops.get(line_index).copied().unwrap_or(0.0),
+            );
+        }
+        ShapedDoc {
+            width,
+            font_size,
+            line_height: metrics.line_height,
+            content_height,
+            lines: shaped,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_batch(
+        &mut self,
+        text: &str,
+        lines: &[SourceLine],
+        range: std::ops::Range<usize>,
+        width: f32,
+        font_size: f32,
+        color: [u8; 4],
+        force_buffer: bool,
+    ) {
+        if range.is_empty() || lines.is_empty() {
+            return;
+        }
+        let range = range.start.min(lines.len())..range.end.min(lines.len());
+        if range.is_empty() {
+            return;
+        }
+        if self.line_cache.len() != lines.len() {
+            self.line_cache.resize_with(lines.len(), || None);
+            self.raster_pixmap = None;
+            self.raster_key = 0;
+            self.buffer_covers = None;
+        }
+        let stale = range.clone().any(|index| {
+            let hash = hash_line(&text[lines[index].byte_start..lines[index].byte_end]);
+            self.line_cache
+                .get(index)
+                .and_then(|entry| entry.as_ref())
+                .is_none_or(|entry| entry.hash != hash)
+        });
+        let covers = Some((range.start, range.end));
+        if !stale && (!force_buffer || self.buffer_covers == covers) {
+            return;
+        }
+        let mut slice = String::new();
+        for (offset, index) in range.clone().enumerate() {
+            if offset > 0 {
+                slice.push('\n');
+            }
+            slice.push_str(&text[lines[index].byte_start..lines[index].byte_end]);
+        }
         let metrics = Metrics::relative(font_size.max(1.0), 1.4);
         self.buffer.set_metrics(metrics);
-        self.buffer.set_size(Some(width.max(1.0)), None);
-        let color = Color::rgba(color[0], color[1], color[2], color[3]);
-        let shaped = typst_isolate::with_ltr_isolates(text);
-        let default_attrs = Attrs::new().family(Family::Monospace).color(color);
-        let spans = syntax_spans(&shaped, &default_attrs);
+        self.buffer.set_size(Some(width.max(1.0)), Some(f32::MAX));
+        let ink = Color::rgba(color[0], color[1], color[2], color[3]);
+        let isolated = typst_isolate::with_ltr_isolates(&slice);
+        let default_attrs = Attrs::new().family(Family::Monospace).color(ink);
+        let spans = syntax_spans(&isolated, &default_attrs);
         self.buffer
             .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+        self.buffer.set_scroll(cosmic_text::Scroll::default());
         self.buffer.shape_until_scroll(&mut self.font_system, false);
 
+        let mut grouped: Vec<Vec<ShapedLine>> = vec![Vec::new(); range.len()];
+        let mut origins = vec![None; range.len()];
+        let mut heights = vec![0.0f32; range.len()];
+        for run in self.buffer.layout_runs() {
+            let local = run.line_i;
+            if local >= range.len() {
+                continue;
+            }
+            let origin = *origins[local].get_or_insert(run.line_top);
+            heights[local] += run.line_height;
+            let line_start_char = lines[range.start + local].char_start;
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for glyph in run.glyphs {
+                let cluster = run
+                    .text
+                    .get(glyph.start..glyph.end)
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|ch| !is_bidi_isolate(*ch))
+                    .collect::<String>();
+                if cluster.is_empty() {
+                    continue;
+                }
+                let start_char = line_start_char
+                    + run.text[..glyph.start.min(run.text.len())]
+                        .chars()
+                        .filter(|ch| !is_bidi_isolate(*ch))
+                        .count();
+                let end_char = start_char + cluster.chars().count();
+                glyphs.push(ShapedGlyph {
+                    x: glyph.x,
+                    y: run.line_top - origin,
+                    w: glyph.w,
+                    level: glyph.level.number(),
+                    start_char,
+                    end_char,
+                    cluster,
+                });
+            }
+            grouped[local].push(ShapedLine {
+                source_line: range.start + local,
+                start_char: line_start_char,
+                top: run.line_top - origin,
+                height: run.line_height,
+                rtl: run.rtl,
+                glyphs,
+            });
+        }
+        let covered = (range.start, range.end);
+        for (offset, index) in range.enumerate() {
+            let hash = hash_line(&text[lines[index].byte_start..lines[index].byte_end]);
+            let mut shaped = std::mem::take(&mut grouped[offset]);
+            if shaped.is_empty() {
+                shaped.push(ShapedLine {
+                    source_line: index,
+                    start_char: lines[index].char_start,
+                    top: 0.0,
+                    height: metrics.line_height,
+                    rtl: false,
+                    glyphs: Vec::new(),
+                });
+            }
+            let height = heights[offset].max(metrics.line_height);
+            self.line_cache[index] = Some(CachedSourceLine {
+                hash,
+                height,
+                lines: shaped,
+            });
+        }
+        self.buffer_covers = Some(covered);
+    }
+
+    fn draw_buffer(
+        &mut self,
+        width: f32,
+        window_height: f32,
+        window_y: f32,
+        origin: f32,
+        color: [u8; 4],
+    ) -> RasterPixmap {
         let w = width.max(1.0).ceil() as u32;
         let h = window_height.max(1.0).ceil() as u32;
-        let offset = window_y.max(0.0).floor() as i32;
+        let offset = (window_y - origin).floor() as i32;
         let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let ink = Color::rgba(color[0], color[1], color[2], color[3]);
         self.buffer.draw(
             &mut self.font_system,
             &mut self.swash,
-            color,
+            ink,
             |x, y, gw, gh, pixel| {
                 blit_rect(
                     &mut pixels,
@@ -249,6 +652,121 @@ impl LayoutEngine {
             pixels,
         }
     }
+}
+
+struct SourceLine {
+    byte_start: usize,
+    byte_end: usize,
+    char_start: usize,
+}
+
+fn source_lines(text: &str) -> Vec<SourceLine> {
+    let mut lines = Vec::new();
+    let mut byte_start = 0usize;
+    let mut char_start = 0usize;
+    for (char_i, (byte, ch)) in text.char_indices().enumerate() {
+        if ch == '\n' {
+            lines.push(SourceLine {
+                byte_start,
+                byte_end: byte,
+                char_start,
+            });
+            byte_start = byte + ch.len_utf8();
+            char_start = char_i + 1;
+        }
+    }
+    lines.push(SourceLine {
+        byte_start,
+        byte_end: text.len(),
+        char_start,
+    });
+    lines
+}
+
+fn line_index_at(lines: &[SourceLine], offset: usize) -> usize {
+    lines
+        .iter()
+        .rposition(|line| line.char_start <= offset)
+        .unwrap_or(0)
+}
+
+fn hash_line(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ (text.len() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+fn visible_range(
+    lines: &[SourceLine],
+    tops: &[f32],
+    engine: &LayoutEngine,
+    text: &str,
+    window_y: f32,
+    window_height: f32,
+    default_h: f32,
+) -> std::ops::Range<usize> {
+    if lines.is_empty() {
+        return 0..0;
+    }
+    let y0 = (window_y - default_h * 2.0).max(0.0);
+    let y1 = window_y + window_height + default_h * 2.0;
+    let mut start = lines.len().saturating_sub(1);
+    for index in 0..lines.len() {
+        let hash = hash_line(&text[lines[index].byte_start..lines[index].byte_end]);
+        let height = engine
+            .line_cache
+            .get(index)
+            .and_then(|entry| entry.as_ref())
+            .filter(|entry| entry.hash == hash)
+            .map(|entry| entry.height)
+            .unwrap_or(default_h);
+        if tops[index] + height >= y0 {
+            start = index;
+            break;
+        }
+    }
+    let mut end = start;
+    while end < lines.len() && tops[end] < y1 {
+        end += 1;
+    }
+    start..end.max(start + 1).min(lines.len())
+}
+
+fn range_key(
+    lines: &[SourceLine],
+    text: &str,
+    range: std::ops::Range<usize>,
+    width: f32,
+    font_size: f32,
+    color: [u8; 4],
+) -> u64 {
+    let mut hash = hash_line(&format!(
+        "{:.2}:{:.2}:{}:{}:{}:{}:{}",
+        width, font_size, color[0], color[1], color[2], range.start, range.end
+    ));
+    for index in range {
+        let line = &lines[index];
+        hash ^= hash_line(&text[line.byte_start..line.byte_end]);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn closest_stop(entry: &CachedSourceLine, preferred_x: f32) -> Option<Caret> {
+    entry
+        .lines
+        .iter()
+        .flat_map(|line| line.caret_stops(10_000.0))
+        .min_by(|a, b| {
+            (a.x - preferred_x)
+                .abs()
+                .partial_cmp(&(b.x - preferred_x).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|stop| stop.caret)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,5 +1596,95 @@ mod tests {
             .filter_map(|(_, attrs)| attrs.color_opt)
             .collect();
         assert!(colors.len() >= 4, "syntax palette collapsed: {spans:?}");
+    }
+
+    #[test]
+    fn viewport_shape_stays_on_visible_lines() {
+        let mut text = String::new();
+        for index in 0..2200 {
+            text.push_str(&format!("line {index} שלום English\n"));
+        }
+        let mut engine = LayoutEngine::new();
+        let _ = engine.shape("warm", 120.0, 14.0);
+        let started = std::time::Instant::now();
+        let doc = engine.shape_viewport(&text, 700.0, 14.0, 0.0, 700.0, Some(0));
+        let elapsed = started.elapsed();
+        assert!(
+            doc.lines.len() < 80,
+            "shaped too many lines: {}",
+            doc.lines.len()
+        );
+        assert!(
+            doc.content_height > 20_000.0,
+            "height {}",
+            doc.content_height
+        );
+        assert!(elapsed.as_millis() < 500, "viewport shape took {elapsed:?}");
+        let started = std::time::Instant::now();
+        let _ = engine.rasterize_window(&text, 700.0, 0.0, 700.0, 14.0, [20, 20, 20, 255]);
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "raster took {:?}",
+            started.elapsed()
+        );
+        text.insert(0, 'x');
+        let started = std::time::Instant::now();
+        let _ = engine.shape_viewport(&text, 700.0, 14.0, 0.0, 700.0, Some(1));
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "edit reshape took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn summary_typ_viewport_opens_within_gate() {
+        let path = r"C:\Users\hnweb\Documents\university\linear2\summary.typ";
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut engine = LayoutEngine::new();
+        let _ = engine.shape("warm", 80.0, 14.0);
+        let started = std::time::Instant::now();
+        let doc = engine.shape_viewport(&text, 720.0, 14.0, 0.0, 800.0, Some(0));
+        let open = started.elapsed();
+        assert!(doc.lines.len() < 100, "lines {}", doc.lines.len());
+        assert!(open.as_millis() < 500, "open viewport {open:?}");
+        let started = std::time::Instant::now();
+        let _ = engine.rasterize_window(&text, 720.0, 400.0, 800.0, 14.0, [28, 25, 23, 255]);
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "scroll raster {:?}",
+            started.elapsed()
+        );
+        let mut edited = text.clone();
+        edited.insert(edited.len() / 2, 'א');
+        let started = std::time::Instant::now();
+        let _ = engine.shape_viewport(&edited, 720.0, 14.0, 400.0, 800.0, Some(edited.len() / 2));
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "type reshape {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn viewport_keeps_visible_bidi_text() {
+        let text = "עברית hello $x<2$ ועוד\nsecond line";
+        let mut engine = LayoutEngine::new();
+        let doc = engine.shape_viewport(text, WIDTH, 14.0, 0.0, 400.0, Some(0));
+        assert!(
+            doc.paint_glyphs().any(|glyph| glyph.cluster.contains('ע')),
+            "hebrew missing\n{}",
+            doc.debug_dump()
+        );
+        assert!(
+            doc.paint_glyphs().any(|glyph| glyph.cluster.contains('h')),
+            "latin missing\n{}",
+            doc.debug_dump()
+        );
+        let top = doc.lines[0].top;
+        let caret = doc.hit_test(12.0, top + 1.0);
+        assert!(caret.offset <= text.chars().count());
     }
 }
