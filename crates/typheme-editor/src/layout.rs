@@ -157,7 +157,10 @@ impl LayoutEngine {
         }
     }
 
-    /// Shape `text` and rasterize every glyph, including Hebrew fallbacks.
+    /// Shape `text` once with rich attrs and rasterize every glyph, including Hebrew fallbacks.
+    ///
+    /// Previously this shaped plain text (for height) then reshaped rich text for draw — two
+    /// full cosmic-text passes per pixmap. One rich pass is enough.
     pub fn rasterize(
         &mut self,
         text: &str,
@@ -166,15 +169,9 @@ impl LayoutEngine {
         font_size: f32,
         color: [u8; 4],
     ) -> RasterPixmap {
-        let doc = self.shape(text, width, font_size);
-        let content_h = doc
-            .lines
-            .last()
-            .map(|line| line.top + line.height)
-            .unwrap_or(doc.line_height);
-        let w = width.max(1.0).ceil() as u32;
-        let h = height.max(content_h).max(1.0).ceil() as u32;
-        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let metrics = Metrics::relative(font_size.max(1.0), 1.4);
+        self.buffer.set_metrics(metrics);
+        self.buffer.set_size(Some(width.max(1.0)), None);
         let color = Color::rgba(color[0], color[1], color[2], color[3]);
         let shaped = typst_isolate::with_ltr_isolates(text);
         let default_attrs = Attrs::new().family(Family::Monospace).color(color);
@@ -182,6 +179,16 @@ impl LayoutEngine {
         self.buffer
             .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let content_h = self
+            .buffer
+            .layout_runs()
+            .last()
+            .map(|run| run.line_top + run.line_height)
+            .unwrap_or(metrics.line_height);
+        let w = width.max(1.0).ceil() as u32;
+        let h = height.max(content_h).max(1.0).ceil() as u32;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
         self.buffer.draw(
             &mut self.font_system,
             &mut self.swash,

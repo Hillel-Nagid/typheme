@@ -24,6 +24,8 @@ pub enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    PrevPage,
+    NextPage,
     ExportPdf,
     SelectTab(usize),
     FindChanged(String),
@@ -246,6 +248,19 @@ fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
         FollowMode::Frozen => pill("Frozen", p.frozen_bg, p.frozen, Message::ToggleFrozen),
     };
 
+    let frozen = chrome.follow.is_frozen();
+    let page_label = format!("{} / {}", chrome.page, chrome.page_count);
+    let prev = if frozen || chrome.page <= 1 {
+        ghost_button_disabled("‹", p)
+    } else {
+        ghost_button("‹", Message::PrevPage, p)
+    };
+    let next = if frozen || chrome.page_count == 0 || chrome.page >= chrome.page_count {
+        ghost_button_disabled("›", p)
+    } else {
+        ghost_button("›", Message::NextPage, p)
+    };
+
     container(
         row![
             pill,
@@ -261,9 +276,9 @@ fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
                 p,
             ),
             ghost_button("+", Message::ZoomIn, p),
-            text(format!("{} / {}", chrome.page, chrome.page_count))
-                .size(FONT_SIZE_UI)
-                .color(p.text_mute),
+            prev,
+            text(page_label).size(FONT_SIZE_UI).color(p.text_mute),
+            next,
         ]
         .align_y(Alignment::Center)
         .padding([0, 8]),
@@ -299,6 +314,18 @@ fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a,
         .style(move |_, _| button::Style {
             background: None,
             text_color: p.text_secondary,
+            border: Border::default(),
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn ghost_button_disabled<'a>(label: &'a str, p: Palette) -> Element<'a, AppMessage> {
+    button(text(label).size(FONT_SIZE_UI).color(p.text_mute))
+        .padding([4, 10])
+        .style(move |_, _| button::Style {
+            background: None,
+            text_color: p.text_mute,
             border: Border::default(),
             ..button::Style::default()
         })

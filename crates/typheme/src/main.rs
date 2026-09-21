@@ -11,9 +11,14 @@ use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
     SidecarBackend, TypstBackend, TypstToolchain, discover, install_latest,
 };
+use iced::widget::operation;
+use iced::widget::scrollable::AbsoluteOffset;
+use iced::widget::Id;
+
 use typheme_ui::{
-    Chrome, ChromeMessage, EditorCanvas, EditorMessage, Message as UiMessage, Mode, PANE_MIN,
-    Palette, PreviewCanvas, chrome_view, find_bar, iced_theme,
+    Chrome, ChromeMessage, EDITOR_SCROLL_ID, EditorCanvas, EditorMessage, Message as UiMessage,
+    Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette, PreviewCanvas, PreviewMessage, chrome_view,
+    find_bar, iced_theme,
 };
 
 const SAMPLE: &str = include_str!("../../../samples/bilingual-article.typ");
@@ -222,6 +227,18 @@ impl App {
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomReset)) => {
                 self.preview_canvas.reset_zoom();
             }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PrevPage)) => {
+                if self.document_mut().preview.prev_page() {
+                    self.sync_preview();
+                    return self.ensure_preview_page_visible();
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::NextPage)) => {
+                if self.document_mut().preview.next_page() {
+                    self.sync_preview();
+                    return self.ensure_preview_page_visible();
+                }
+            }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ExportPdf)) => {
                 return self.export_pdf();
             }
@@ -262,7 +279,23 @@ impl App {
                 self.document_mut().find.open = false;
                 self.sync_editor();
             }
+            Message::Ui(UiMessage::Preview(PreviewMessage::Scrolled {
+                offset_y,
+                viewport_w,
+                viewport_h,
+            })) => {
+                self.preview_canvas
+                    .set_viewport(offset_y, viewport_w, viewport_h);
+            }
             Message::Ui(UiMessage::Editor(message)) => {
+                if let EditorMessage::Scrolled {
+                    offset_y,
+                    viewport_h,
+                } = message
+                {
+                    self.editor.set_viewport(offset_y, viewport_h);
+                    return Task::none();
+                }
                 let text_changed = matches!(
                     &message,
                     EditorMessage::Insert(_)
@@ -286,15 +319,19 @@ impl App {
                 let caret = self.document().session.selection().caret_offset();
                 self.document_mut().preview.follow_caret(caret);
                 self.sync_preview();
+                let scroll = self.ensure_caret_visible();
+                let preview_scroll = self.ensure_preview_highlight_visible();
                 return if text_changed {
                     Task::batch([
                         task,
+                        scroll,
+                        preview_scroll,
                         self.schedule_compile(Duration::from_millis(180)),
                         Self::poll_diagnostics_task(),
                         self.autosave_task(),
                     ])
                 } else {
-                    task
+                    Task::batch([task, scroll, preview_scroll])
                 };
             }
             Message::Paste(Some(text)) => {
@@ -318,6 +355,7 @@ impl App {
                 let caret = self.document().session.selection().caret_offset();
                 self.document_mut().preview.follow_caret(caret);
                 self.sync_preview();
+                return self.ensure_preview_highlight_visible();
             }
             Message::PreviewCompiled(Err(error)) => {
                 self.compile_error = Some(error);
@@ -459,6 +497,7 @@ impl App {
             EditorMessage::OpenFind => {
                 self.document_mut().find.open = true;
             }
+            EditorMessage::Scrolled { .. } => {}
         }
         Task::none()
     }
@@ -470,6 +509,47 @@ impl App {
         let find_matches = self.document().find.matches.clone();
         self.editor
             .set_document(text, selection, &diagnostics, &find_matches);
+    }
+
+    fn ensure_caret_visible(&self) -> Task<Message> {
+        let caret = self.document().session.selection().head_caret();
+        let Some(offset_y) = self.editor.scroll_offset_for_caret(caret) else {
+            return Task::none();
+        };
+        operation::scroll_to(
+            Id::new(EDITOR_SCROLL_ID),
+            AbsoluteOffset {
+                x: None,
+                y: Some(offset_y),
+            },
+        )
+    }
+
+    fn ensure_preview_highlight_visible(&self) -> Task<Message> {
+        let Some(offset_y) = self.preview_canvas.scroll_offset_for_highlight() else {
+            return Task::none();
+        };
+        operation::scroll_to(
+            Id::new(PREVIEW_SCROLL_ID),
+            AbsoluteOffset {
+                x: None,
+                y: Some(offset_y),
+            },
+        )
+    }
+
+    fn ensure_preview_page_visible(&self) -> Task<Message> {
+        // New page: snap preview scroll to top (unless Frozen — no scrollable).
+        if self.document().preview.mode.is_frozen() {
+            return Task::none();
+        }
+        operation::scroll_to(
+            Id::new(PREVIEW_SCROLL_ID),
+            AbsoluteOffset {
+                x: None,
+                y: Some(0.0),
+            },
+        )
     }
 
     fn sync_preview(&mut self) {

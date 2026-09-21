@@ -111,6 +111,28 @@ impl PreviewState {
         self.pages.get(self.page.saturating_sub(1) as usize)
     }
 
+    /// Manual page navigation. No-op while Frozen (scroll/focus locked).
+    pub fn set_page(&mut self, page: u32) -> bool {
+        if self.mode.is_frozen() || self.page_count == 0 {
+            return false;
+        }
+        let page = page.clamp(1, self.page_count);
+        if self.page == page {
+            return false;
+        }
+        self.page = page;
+        self.highlight = None;
+        true
+    }
+
+    pub fn prev_page(&mut self) -> bool {
+        self.set_page(self.page.saturating_sub(1))
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        self.set_page(self.page.saturating_add(1))
+    }
+
     fn apply_now(&mut self, event: PreviewEvent) {
         self.generation = Generation(event.generation);
         self.page_count = event.pages.len() as u32;
@@ -207,5 +229,49 @@ mod tests {
         state.follow_caret(5);
         assert_eq!(state.page, 1);
         assert_eq!(state.highlight.expect("highlight").y, 2.0);
+    }
+
+    fn multi_page_event(generation: u64) -> PreviewEvent {
+        PreviewEvent {
+            generation,
+            pages: vec![
+                PagePixmap {
+                    width: 10,
+                    height: 20,
+                    png: Arc::from([1]),
+                },
+                PagePixmap {
+                    width: 10,
+                    height: 20,
+                    png: Arc::from([2]),
+                },
+            ],
+            diagnostics: Vec::new(),
+            source_regions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn next_prev_page_navigates_when_live() {
+        let mut state = PreviewState::new();
+        state.apply_compile(multi_page_event(1));
+        assert_eq!(state.page, 1);
+        assert!(state.next_page());
+        assert_eq!(state.page, 2);
+        assert!(!state.next_page());
+        assert!(state.prev_page());
+        assert_eq!(state.page, 1);
+    }
+
+    #[test]
+    fn frozen_blocks_manual_page_navigation() {
+        let mut state = PreviewState::new();
+        state.apply_compile(multi_page_event(1));
+        state.toggle_frozen();
+        assert!(!state.next_page());
+        assert_eq!(state.page, 1);
+        state.toggle_frozen();
+        assert!(state.next_page());
+        assert_eq!(state.page, 2);
     }
 }

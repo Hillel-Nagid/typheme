@@ -173,3 +173,44 @@ fn move_visual_onto_empty_line_exists() {
         doc.debug_dump()
     );
 }
+
+
+#[test]
+fn move_vertical_across_empty_lines() {
+    let mut engine = LayoutEngine::new();
+    let text = "ab\n\ncd";
+    let doc = engine.shape(text, 400.0, 14.0);
+    assert!(doc.lines.len() >= 3, "{}", doc.debug_dump());
+    let start = doc.hit_test(4.0, doc.lines[0].top + 5.0);
+    let mid = doc.move_vertical(start, 1);
+    let end = doc.move_vertical(mid, 1);
+    assert_eq!(
+        mid.offset, 3,
+        "Down from line0 should land on empty line offset 3; start={start:?} mid={mid:?}\n{}",
+        doc.debug_dump()
+    );
+    assert!(
+        end.offset >= 4,
+        "second Down should reach line2; mid={mid:?} end={end:?}\n{}",
+        doc.debug_dump()
+    );
+    let back = doc.move_vertical(end, -1);
+    assert_eq!(
+        back.offset, 3,
+        "Up from line2 should hit empty line; end={end:?} back={back:?}\n{}",
+        doc.debug_dump()
+    );
+}
+
+#[test]
+fn empty_line_caret_rect_has_nonzero_height() {
+    let mut engine = LayoutEngine::new();
+    let doc = engine.shape("שלום\n\nעולם", 400.0, 14.0);
+    let caret = Caret::new(5, Affinity::After);
+    let rect = doc.caret_rect(caret);
+    assert!(
+        rect.height > 1.0,
+        "empty-line caret must have line height for scroll-into-view; {rect:?}\n{}",
+        doc.debug_dump()
+    );
+}

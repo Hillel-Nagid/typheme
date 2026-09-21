@@ -6,10 +6,13 @@ use iced::advanced::image::{FilterMethod, Handle, Image};
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Geometry, Path, Stroke};
-use iced::widget::{Action, Canvas};
-use iced::{Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::scrollable::Viewport;
+use iced::widget::{Action, Canvas, Id, scrollable};
+use iced::{Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
-use typheme_editor::{Caret, Diagnostic, LayoutEngine, Selection, VisualDirection};
+use typheme_editor::{
+    Caret, Diagnostic, LayoutEngine, Selection, ShapedDoc, TextRect, VisualDirection,
+};
 
 use crate::Message as AppMessage;
 use crate::tokens::FONT_SIZE_EDITOR;
@@ -54,7 +57,14 @@ pub enum Message {
     Cut,
     Paste,
     OpenFind,
+    Scrolled {
+        offset_y: f32,
+        viewport_h: f32,
+    },
 }
+
+/// Stable id for editor `scrollable` — used by scroll-into-view tasks.
+pub const EDITOR_SCROLL_ID: &str = "typheme-editor-scroll";
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -75,7 +85,17 @@ pub struct EditorCanvas {
     engine: RefCell<LayoutEngine>,
     cache: Cache,
     last_width: Cell<f32>,
-    last_height: Cell<f32>,
+    scroll_offset_y: Cell<f32>,
+    viewport_height: Cell<f32>,
+    /// Reused across hit-test / caret / selection paints within a frame.
+    shaped: RefCell<Option<CachedShape>>,
+}
+
+struct CachedShape {
+    text: String,
+    width: f32,
+    font_size: f32,
+    doc: ShapedDoc,
 }
 
 impl EditorCanvas {
@@ -90,7 +110,9 @@ impl EditorCanvas {
             engine: RefCell::new(LayoutEngine::new()),
             cache: Cache::new(),
             last_width: Cell::new(1.0),
-            last_height: Cell::new(1.0),
+            scroll_offset_y: Cell::new(0.0),
+            viewport_height: Cell::new(1.0),
+            shaped: RefCell::new(None),
         }
     }
 
@@ -105,6 +127,7 @@ impl EditorCanvas {
         if self.text != text {
             self.text = text;
             self.cache.clear();
+            self.shaped.borrow_mut().take();
         }
         self.selection = selection;
         self.diagnostics.clone_from_slice(diagnostics);
@@ -118,37 +141,102 @@ impl EditorCanvas {
         }
     }
 
+    pub fn set_viewport(&mut self, offset_y: f32, viewport_h: f32) {
+        self.scroll_offset_y.set(offset_y.max(0.0));
+        if viewport_h > 1.0 {
+            self.viewport_height.set(viewport_h);
+        }
+    }
+
     pub fn view(&self) -> Element<'_, AppMessage> {
-        Canvas::new(self).width(Fill).height(Fill).into()
+        let content_h = self
+            .content_height()
+            .max(self.viewport_height.get())
+            .max(1.0);
+        let canvas = Canvas::new(self)
+            .width(Fill)
+            .height(Length::Fixed(content_h));
+        scrollable(canvas)
+            .id(Id::new(EDITOR_SCROLL_ID))
+            .width(Fill)
+            .height(Fill)
+            .on_scroll(|viewport: Viewport| {
+                let offset = viewport.absolute_offset();
+                AppMessage::Editor(Message::Scrolled {
+                    offset_y: offset.y,
+                    viewport_h: viewport.bounds().height,
+                })
+            })
+            .into()
     }
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.engine
-            .borrow_mut()
-            .shape(&self.text, width, self.font_size)
-            .move_visual(caret, direction)
+        self.with_shaped(width, |doc| doc.move_visual(caret, direction))
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
         let width = self.last_width.get().max(1.0);
-        self.engine
-            .borrow_mut()
-            .shape(&self.text, width, self.font_size)
-            .move_vertical(caret, lines)
+        self.with_shaped(width, |doc| doc.move_vertical(caret, lines))
+    }
+
+    /// If the caret is outside the visible viewport, returns the absolute Y
+    /// scroll offset that brings it back into view (with a small margin).
+    pub fn scroll_offset_for_caret(&self, caret: Caret) -> Option<f32> {
+        let width = self.last_width.get().max(1.0);
+        let vh = self.viewport_height.get();
+        if vh <= 1.0 {
+            return None;
+        }
+        let rect = self.with_shaped(width, |doc| doc.caret_rect(caret));
+        scroll_offset_for_rect(rect, self.scroll_offset_y.get(), vh)
     }
 
     fn page_lines(&self) -> i32 {
-        (self.last_height.get() / (self.font_size * 1.4))
+        (self.viewport_height.get() / (self.font_size * 1.4))
             .floor()
             .max(1.0) as i32
     }
 
-    fn hit_test(&self, point: Point, width: f32) -> Caret {
-        self.engine
+    fn content_height(&self) -> f32 {
+        let width = self.last_width.get().max(1.0);
+        self.with_shaped(width, |doc| {
+            doc.lines
+                .last()
+                .map(|line| line.top + line.height)
+                .unwrap_or(doc.line_height)
+                .max(doc.line_height)
+        })
+    }
+
+    fn with_shaped<R>(&self, width: f32, f: impl FnOnce(&ShapedDoc) -> R) -> R {
+        let width = width.max(1.0);
+        {
+            let cache = self.shaped.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.text == self.text
+                && (cached.width - width).abs() < 0.5
+                && (cached.font_size - self.font_size).abs() < 0.01
+            {
+                return f(&cached.doc);
+            }
+        }
+        let doc = self
+            .engine
             .borrow_mut()
-            .shape(&self.text, width.max(1.0), self.font_size)
-            .hit_test(point.x, point.y)
+            .shape(&self.text, width, self.font_size);
+        let mut cache = self.shaped.borrow_mut();
+        *cache = Some(CachedShape {
+            text: self.text.clone(),
+            width,
+            font_size: self.font_size,
+            doc,
+        });
+        f(&cache.as_ref().unwrap().doc)
+    }
+
+    fn hit_test(&self, point: Point, width: f32) -> Caret {
+        self.with_shaped(width.max(1.0), |doc| doc.hit_test(point.x, point.y))
     }
 
     fn paint_document(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
@@ -183,11 +271,9 @@ impl EditorCanvas {
     }
 
     fn paint_selection(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, bounds.width.max(1.0), self.font_size);
-        let rects = doc.selection_rects(self.selection);
+        let rects = self.with_shaped(bounds.width.max(1.0), |doc| {
+            doc.selection_rects(self.selection)
+        });
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
@@ -200,29 +286,28 @@ impl EditorCanvas {
     }
 
     fn paint_find_matches(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, bounds.width.max(1.0), self.font_size);
+        let ranges = self.find_matches.clone();
+        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
+            ranges
+                .iter()
+                .flat_map(|range| doc.selection_rects(Selection::new(range.start, range.end)))
+                .collect()
+        });
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for range in &self.find_matches {
-            for rect in doc.selection_rects(Selection::new(range.start, range.end)) {
-                frame.fill_rectangle(
-                    Point::new(rect.x, rect.y),
-                    Size::new(rect.width, rect.height),
-                    Color::from_rgba(0.95, 0.70, 0.18, 0.20),
-                );
-            }
+        for rect in rects {
+            frame.fill_rectangle(
+                Point::new(rect.x, rect.y),
+                Size::new(rect.width, rect.height),
+                Color::from_rgba(0.95, 0.70, 0.18, 0.20),
+            );
         }
         frame.into_geometry()
     }
 
     fn paint_caret(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, bounds.width.max(1.0), self.font_size);
-        let rect = doc.caret_rect(self.selection.head_caret());
+        let rect = self.with_shaped(bounds.width.max(1.0), |doc| {
+            doc.caret_rect(self.selection.head_caret())
+        });
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = Path::rectangle(
             Point::new(rect.x, rect.y),
@@ -233,33 +318,53 @@ impl EditorCanvas {
     }
 
     fn paint_diagnostics(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let doc = self
-            .engine
-            .borrow_mut()
-            .shape(&self.text, bounds.width.max(1.0), self.font_size);
+        let diagnostics = self.diagnostics.clone();
+        let rects: Vec<TextRect> = self.with_shaped(bounds.width.max(1.0), |doc| {
+            diagnostics
+                .iter()
+                .flat_map(|diagnostic| {
+                    doc.selection_rects(Selection::new(
+                        diagnostic.range.start,
+                        diagnostic.range.end,
+                    ))
+                })
+                .collect()
+        });
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for diagnostic in &self.diagnostics {
-            let selection = Selection::new(diagnostic.range.start, diagnostic.range.end);
-            for rect in doc.selection_rects(selection) {
-                let y = rect.y + rect.height - 1.0;
-                let mut x = rect.x;
-                while x < rect.x + rect.width {
-                    let path = Path::new(|builder| {
-                        builder.move_to(Point::new(x, y));
-                        builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
-                        builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
-                    });
-                    frame.stroke(
-                        &path,
-                        Stroke::default()
-                            .with_width(1.0)
-                            .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
-                    );
-                    x += 4.0;
-                }
+        for rect in rects {
+            let y = rect.y + rect.height - 1.0;
+            let mut x = rect.x;
+            while x < rect.x + rect.width {
+                let path = Path::new(|builder| {
+                    builder.move_to(Point::new(x, y));
+                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
+                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
+                });
+                frame.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_width(1.0)
+                        .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
+                );
+                x += 4.0;
             }
         }
         frame.into_geometry()
+    }
+}
+
+/// Pure scroll-into-view math (unit-tested). Returns new absolute Y if a scroll is needed.
+pub fn scroll_offset_for_rect(rect: TextRect, offset_y: f32, viewport_h: f32) -> Option<f32> {
+    if viewport_h <= 1.0 {
+        return None;
+    }
+    let margin = 4.0;
+    if rect.y < offset_y + margin {
+        Some((rect.y - margin).max(0.0))
+    } else if rect.y + rect.height > offset_y + viewport_h - margin {
+        Some((rect.y + rect.height + margin - viewport_h).max(0.0))
+    } else {
+        None
     }
 }
 
@@ -466,7 +571,6 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         self.last_width.set(bounds.width);
-        self.last_height.set(bounds.height);
         let mut layers = Vec::with_capacity(3);
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
@@ -550,5 +654,33 @@ mod tests {
         assert_eq!(word_range_at(text, 5), 5..10);
         assert_eq!(line_range_at(text, 7), 0..10);
         assert_eq!(line_range_at(text, 12), 11..15);
+    }
+
+    #[test]
+    fn scroll_into_view_when_caret_below_fold() {
+        let rect = TextRect {
+            x: 0.0,
+            y: 500.0,
+            width: 1.5,
+            height: 20.0,
+        };
+        let next = scroll_offset_for_rect(rect, 0.0, 200.0).expect("should scroll");
+        assert!(next > 300.0, "expected scroll near caret, got {next}");
+        assert!(
+            scroll_offset_for_rect(rect, next, 200.0).is_none(),
+            "caret should be visible after scroll"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_when_caret_above_fold() {
+        let rect = TextRect {
+            x: 0.0,
+            y: 10.0,
+            width: 1.5,
+            height: 20.0,
+        };
+        let next = scroll_offset_for_rect(rect, 400.0, 200.0).expect("should scroll up");
+        assert!(next < 50.0, "expected near-top scroll, got {next}");
     }
 }
