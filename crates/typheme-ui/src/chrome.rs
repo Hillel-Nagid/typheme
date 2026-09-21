@@ -21,6 +21,9 @@ pub enum Message {
     CloseWindow,
     TogglePreview,
     ToggleFrozen,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     ExportPdf,
     SelectTab(usize),
     FindChanged(String),
@@ -38,6 +41,7 @@ pub struct Chrome {
     pub follow: FollowMode,
     pub page: u32,
     pub page_count: u32,
+    pub zoom_percent: u16,
     pub status: String,
 }
 
@@ -246,6 +250,17 @@ fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
         row![
             pill,
             space::horizontal(),
+            ghost_button("−", Message::ZoomOut, p),
+            ghost_button_owned(
+                if chrome.zoom_percent == 100 {
+                    "Fit".to_owned()
+                } else {
+                    format!("{}%", chrome.zoom_percent)
+                },
+                Message::ZoomReset,
+                p,
+            ),
+            ghost_button("+", Message::ZoomIn, p),
             text(format!("{} / {}", chrome.page, chrome.page_count))
                 .size(FONT_SIZE_UI)
                 .color(p.text_mute),
@@ -278,6 +293,19 @@ fn status_line(chrome: &Chrome) -> Element<'static, AppMessage> {
 }
 
 fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a, AppMessage> {
+    button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
+        .on_press(AppMessage::Chrome(message))
+        .padding([4, 10])
+        .style(move |_, _| button::Style {
+            background: None,
+            text_color: p.text_secondary,
+            border: Border::default(),
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn ghost_button_owned(label: String, message: Message, p: Palette) -> Element<'static, AppMessage> {
     button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
         .on_press(AppMessage::Chrome(message))
         .padding([4, 10])

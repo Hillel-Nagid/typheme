@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use iced::advanced::image::{FilterMethod, Handle, Image};
 use iced::keyboard::{self, Key, key::Named};
@@ -27,9 +28,27 @@ pub enum Message {
         lines: i32,
         extend: bool,
     },
+    Select {
+        anchor: usize,
+        caret: Caret,
+    },
+    MoveWord {
+        direction: i32,
+        extend: bool,
+    },
+    MoveLineBoundary {
+        end: bool,
+        extend: bool,
+    },
+    MoveDocumentBoundary {
+        end: bool,
+        extend: bool,
+    },
     Insert(String),
     Backspace,
     Delete,
+    Undo,
+    Redo,
     SelectAll,
     Copy,
     Cut,
@@ -41,6 +60,9 @@ pub enum Message {
 pub struct State {
     focused: bool,
     dragging: bool,
+    last_click_at: Option<Instant>,
+    last_click_position: Option<Point>,
+    click_count: u8,
 }
 
 pub struct EditorCanvas {
@@ -53,6 +75,7 @@ pub struct EditorCanvas {
     engine: RefCell<LayoutEngine>,
     cache: Cache,
     last_width: Cell<f32>,
+    last_height: Cell<f32>,
 }
 
 impl EditorCanvas {
@@ -67,6 +90,7 @@ impl EditorCanvas {
             engine: RefCell::new(LayoutEngine::new()),
             cache: Cache::new(),
             last_width: Cell::new(1.0),
+            last_height: Cell::new(1.0),
         }
     }
 
@@ -112,6 +136,12 @@ impl EditorCanvas {
             .borrow_mut()
             .shape(&self.text, width, self.font_size)
             .move_vertical(caret, lines)
+    }
+
+    fn page_lines(&self) -> i32 {
+        (self.last_height.get() / (self.font_size * 1.4))
+            .floor()
+            .max(1.0) as i32
     }
 
     fn hit_test(&self, point: Point, width: f32) -> Caret {
@@ -254,23 +284,62 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 };
                 state.focused = true;
                 state.dragging = true;
-                publish(Message::MoveTo {
-                    caret: self.hit_test(point, bounds.width),
-                    extend: false,
-                })
+                let now = Instant::now();
+                let repeated = state
+                    .last_click_at
+                    .zip(state.last_click_position)
+                    .is_some_and(|(at, previous)| {
+                        now.duration_since(at) <= Duration::from_millis(500)
+                            && (point.x - previous.x).powi(2) + (point.y - previous.y).powi(2)
+                                <= 25.0
+                    });
+                state.click_count = if repeated {
+                    state.click_count % 3 + 1
+                } else {
+                    1
+                };
+                state.last_click_at = Some(now);
+                state.last_click_position = Some(point);
+
+                let caret = self.hit_test(point, bounds.width);
+                match state.click_count {
+                    2 => {
+                        let range = word_range_at(&self.text, caret.offset);
+                        publish(Message::Select {
+                            anchor: range.start,
+                            caret: Caret::new(range.end, caret.affinity),
+                        })
+                    }
+                    3 => {
+                        let range = line_range_at(&self.text, caret.offset);
+                        publish(Message::Select {
+                            anchor: range.start,
+                            caret: Caret::new(range.end, caret.affinity),
+                        })
+                    }
+                    _ => publish(Message::MoveTo {
+                        caret,
+                        extend: false,
+                    }),
+                }
             }
-            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if state.dragging =>
-            {
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state.dragging = false;
                 Some(Action::capture())
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                let point = cursor.position_from(bounds.position())?;
+                let Some(point) = cursor.position_from(bounds.position()) else {
+                    state.dragging = false;
+                    return None;
+                };
                 publish(Message::MoveTo {
                     caret: self.hit_test(point, bounds.width),
                     extend: true,
                 })
+            }
+            canvas::Event::Mouse(mouse::Event::CursorLeft) => {
+                state.dragging = false;
+                None
             }
             canvas::Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -281,6 +350,14 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 let extend = modifiers.shift();
                 let command = modifiers.command();
                 match key.as_ref() {
+                    Key::Named(Named::ArrowLeft) if command => publish(Message::MoveWord {
+                        direction: -1,
+                        extend,
+                    }),
+                    Key::Named(Named::ArrowRight) if command => publish(Message::MoveWord {
+                        direction: 1,
+                        extend,
+                    }),
                     Key::Named(Named::ArrowLeft) => publish(Message::MoveVisual {
                         direction: VisualDirection::Left,
                         extend,
@@ -295,15 +372,72 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Named(Named::ArrowDown) => {
                         publish(Message::MoveVertical { lines: 1, extend })
                     }
+                    Key::Named(Named::Home) if command => {
+                        publish(Message::MoveDocumentBoundary { end: false, extend })
+                    }
+                    Key::Named(Named::End) if command => {
+                        publish(Message::MoveDocumentBoundary { end: true, extend })
+                    }
+                    Key::Named(Named::Home) => {
+                        publish(Message::MoveLineBoundary { end: false, extend })
+                    }
+                    Key::Named(Named::End) => {
+                        publish(Message::MoveLineBoundary { end: true, extend })
+                    }
+                    Key::Named(Named::PageUp) => publish(Message::MoveVertical {
+                        lines: -self.page_lines(),
+                        extend,
+                    }),
+                    Key::Named(Named::PageDown) => publish(Message::MoveVertical {
+                        lines: self.page_lines(),
+                        extend,
+                    }),
                     Key::Named(Named::Backspace) => publish(Message::Backspace),
                     Key::Named(Named::Delete) => publish(Message::Delete),
                     Key::Named(Named::Enter) => publish(Message::Insert("\n".into())),
                     Key::Named(Named::Tab) => publish(Message::Insert("\t".into())),
-                    Key::Character("a") if command => publish(Message::SelectAll),
-                    Key::Character("c") if command => publish(Message::Copy),
-                    Key::Character("x") if command => publish(Message::Cut),
-                    Key::Character("v") if command => publish(Message::Paste),
-                    Key::Character("f") if command => publish(Message::OpenFind),
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("a") => {
+                        publish(Message::SelectAll)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("c") => {
+                        publish(Message::Copy)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("x") => {
+                        publish(Message::Cut)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("v") => {
+                        publish(Message::Paste)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("f") => {
+                        publish(Message::OpenFind)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("s") => Some(
+                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::SaveDocument))
+                            .and_capture(),
+                    ),
+                    Key::Character(value)
+                        if command && extend && value.eq_ignore_ascii_case("z") =>
+                    {
+                        publish(Message::Redo)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("z") => {
+                        publish(Message::Undo)
+                    }
+                    Key::Character(value) if command && value.eq_ignore_ascii_case("y") => {
+                        publish(Message::Redo)
+                    }
+                    Key::Character("=" | "+") if command => Some(
+                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomIn))
+                            .and_capture(),
+                    ),
+                    Key::Character("-") if command => Some(
+                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomOut))
+                            .and_capture(),
+                    ),
+                    Key::Character("0") if command => Some(
+                        Action::publish(AppMessage::Chrome(crate::ChromeMessage::ZoomReset))
+                            .and_capture(),
+                    ),
                     _ if !command && !modifiers.alt() => text
                         .as_ref()
                         .filter(|value| !value.chars().any(char::is_control))
@@ -311,7 +445,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                             Action::publish(AppMessage::Editor(Message::Insert(value.to_string())))
                                 .and_capture()
                         }),
-                    _ => Some(Action::capture()),
+                    _ => None,
                 }
             }
             canvas::Event::InputMethod(iced::advanced::input_method::Event::Commit(text))
@@ -332,6 +466,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         self.last_width.set(bounds.width);
+        self.last_height.set(bounds.height);
         let mut layers = Vec::with_capacity(3);
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
@@ -360,5 +495,60 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return 0..0;
+    }
+    let index = offset.min(chars.len().saturating_sub(1));
+    let class = char_class(chars[index]);
+    let mut start = index;
+    let mut end = index + 1;
+    while start > 0 && char_class(chars[start - 1]) == class {
+        start -= 1;
+    }
+    while end < chars.len() && char_class(chars[end]) == class {
+        end += 1;
+    }
+    start..end
+}
+
+fn char_class(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        0
+    } else if ch.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+fn line_range_at(text: &str, offset: usize) -> Range<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let offset = offset.min(chars.len());
+    let start = chars[..offset]
+        .iter()
+        .rposition(|ch| *ch == '\n')
+        .map_or(0, |index| index + 1);
+    let end = chars[offset..]
+        .iter()
+        .position(|ch| *ch == '\n')
+        .map_or(chars.len(), |index| offset + index);
+    start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_click_ranges_use_character_offsets() {
+        let text = "שלום hello\nnext";
+        assert_eq!(word_range_at(text, 5), 5..10);
+        assert_eq!(line_range_at(text, 7), 0..10);
+        assert_eq!(line_range_at(text, 12), 11..15);
     }
 }

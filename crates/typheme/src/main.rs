@@ -213,6 +213,15 @@ impl App {
                 self.document_mut().preview.toggle_frozen();
                 self.sync_preview();
             }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomIn)) => {
+                self.preview_canvas.zoom_in();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomOut)) => {
+                self.preview_canvas.zoom_out();
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomReset)) => {
+                self.preview_canvas.reset_zoom();
+            }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ExportPdf)) => {
                 return self.export_pdf();
             }
@@ -260,8 +269,16 @@ impl App {
                         | EditorMessage::Backspace
                         | EditorMessage::Delete
                         | EditorMessage::Cut
+                        | EditorMessage::Undo
+                        | EditorMessage::Redo
                 );
                 let task = self.update_editor(message);
+                if text_changed {
+                    let query = self.document().find.query.clone();
+                    if !query.is_empty() {
+                        self.document_mut().update_find(query);
+                    }
+                }
                 self.sync_editor();
                 if text_changed {
                     self.sync_lsp();
@@ -282,6 +299,10 @@ impl App {
             }
             Message::Paste(Some(text)) => {
                 self.document_mut().session.insert(&text);
+                let query = self.document().find.query.clone();
+                if !query.is_empty() {
+                    self.document_mut().update_find(query);
+                }
                 self.sync_editor();
                 self.sync_lsp();
                 return Task::batch([
@@ -391,6 +412,20 @@ impl App {
                     .move_vertical(self.document().session.selection().head_caret(), lines);
                 self.document_mut().session.move_caret_to(caret, extend);
             }
+            EditorMessage::Select { anchor, caret } => {
+                self.document_mut().session.select(anchor, caret);
+            }
+            EditorMessage::MoveWord { direction, extend } => {
+                self.document_mut().session.move_word(direction, extend);
+            }
+            EditorMessage::MoveLineBoundary { end, extend } => {
+                self.document_mut().session.move_line_boundary(end, extend);
+            }
+            EditorMessage::MoveDocumentBoundary { end, extend } => {
+                self.document_mut()
+                    .session
+                    .move_document_boundary(end, extend);
+            }
             EditorMessage::Insert(text) => {
                 self.document_mut().session.insert(&text);
             }
@@ -399,6 +434,12 @@ impl App {
             }
             EditorMessage::Delete => {
                 self.document_mut().session.delete_forward();
+            }
+            EditorMessage::Undo => {
+                self.document_mut().session.undo();
+            }
+            EditorMessage::Redo => {
+                self.document_mut().session.redo();
             }
             EditorMessage::SelectAll => self.document_mut().session.select_all(),
             EditorMessage::Copy => {
@@ -690,6 +731,7 @@ impl App {
                 follow: self.document().preview.mode,
                 page: self.document().preview.page,
                 page_count: self.document().preview.page_count,
+                zoom_percent: self.preview_canvas.zoom_percent(),
                 status,
             },
             self.editor.view(),

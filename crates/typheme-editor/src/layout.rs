@@ -23,6 +23,7 @@ pub struct ShapedDoc {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapedLine {
     pub source_line: usize,
+    pub start_char: usize,
     pub top: f32,
     pub height: f32,
     pub rtl: bool,
@@ -140,6 +141,7 @@ impl LayoutEngine {
             }
             lines.push(ShapedLine {
                 source_line: run.line_i,
+                start_char: source_line_starts.get(run.line_i).copied().unwrap_or(0),
                 top: run.line_top,
                 height: run.line_height,
                 rtl: run.rtl,
@@ -612,6 +614,12 @@ impl ShapedDoc {
 
 impl ShapedLine {
     fn caret_stops(&self) -> Vec<CaretStop> {
+        if self.glyphs.is_empty() {
+            return vec![CaretStop {
+                x: 0.0,
+                caret: Caret::new(self.start_char, Affinity::After),
+            }];
+        }
         let mut stops = Vec::with_capacity(self.glyphs.len() * 2);
         for glyph in &self.glyphs {
             let rtl = glyph.level % 2 == 1;

@@ -14,6 +14,7 @@ pub struct PreviewCanvas {
     handle: Option<Handle>,
     page_size: Size,
     highlight: Option<SourceRegion>,
+    zoom: f32,
     cache: Cache,
 }
 
@@ -25,6 +26,7 @@ impl PreviewCanvas {
             handle: None,
             page_size: Size::ZERO,
             highlight: None,
+            zoom: 1.0,
             cache: Cache::new(),
         }
     }
@@ -51,6 +53,30 @@ impl PreviewCanvas {
 
     pub fn view(&self) -> Element<'_, Message> {
         Canvas::new(self).width(Fill).height(Fill).into()
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom * 1.1);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom / 1.1);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.set_zoom(1.0);
+    }
+
+    pub fn zoom_percent(&self) -> u16 {
+        (self.zoom * 100.0).round() as u16
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        let zoom = zoom.clamp(0.25, 4.0);
+        if (self.zoom - zoom).abs() > f32::EPSILON {
+            self.zoom = zoom;
+            self.cache.clear();
+        }
     }
 }
 
@@ -85,7 +111,8 @@ impl canvas::Program<Message> for &PreviewCanvas {
             );
             let scale = (available.width / self.page_size.width)
                 .min(available.height / self.page_size.height)
-                .max(0.01);
+                .max(0.01)
+                * self.zoom;
             let size = Size::new(self.page_size.width * scale, self.page_size.height * scale);
             let origin = Point::new(
                 (bounds.width - size.width) / 2.0,
@@ -108,5 +135,36 @@ impl canvas::Program<Message> for &PreviewCanvas {
                 );
             }
         })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_controls_adjust_and_reset_fit_scale() {
+        let mut preview = PreviewCanvas::new();
+        assert_eq!(preview.zoom_percent(), 100);
+        preview.zoom_in();
+        assert_eq!(preview.zoom_percent(), 110);
+        preview.zoom_out();
+        assert_eq!(preview.zoom_percent(), 100);
+        preview.zoom_in();
+        preview.reset_zoom();
+        assert_eq!(preview.zoom_percent(), 100);
+    }
+
+    #[test]
+    fn zoom_is_clamped_to_readable_limits() {
+        let mut preview = PreviewCanvas::new();
+        for _ in 0..100 {
+            preview.zoom_out();
+        }
+        assert_eq!(preview.zoom_percent(), 25);
+        for _ in 0..100 {
+            preview.zoom_in();
+        }
+        assert_eq!(preview.zoom_percent(), 400);
     }
 }
