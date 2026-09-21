@@ -58,6 +58,8 @@ pub enum Message {
     Paste,
     Complete,
     OpenFind,
+    OpenDocument,
+    SaveDocument,
     SelectNextOccurrence,
     Scrolled {
         offset_y: f32,
@@ -748,6 +750,22 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                         if command
                             && !extend
                             && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("s") =>
+                    {
+                        publish(Message::SaveDocument)
+                    }
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
+                            && value.eq_ignore_ascii_case("o") =>
+                    {
+                        publish(Message::OpenDocument)
+                    }
+                    Key::Character(value)
+                        if command
+                            && !extend
+                            && !modifiers.alt()
                             && value.eq_ignore_ascii_case("f") =>
                     {
                         publish(Message::OpenFind)
@@ -763,13 +781,21 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     Key::Character(value) if command && value.eq_ignore_ascii_case("y") => {
                         publish(Message::Redo)
                     }
-                    _ if !command && !modifiers.alt() => text
-                        .as_ref()
-                        .filter(|value| !value.chars().any(char::is_control))
-                        .map(|value| {
-                            Action::publish(AppMessage::Editor(Message::Insert(value.to_string())))
-                                .and_capture()
-                        }),
+                    Key::Character(value) if !command && !modifiers.alt() => {
+                        let insert = text
+                            .as_ref()
+                            .filter(|value| !value.chars().any(char::is_control))
+                            .map(|value| value.to_string())
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                let raw = value.to_string();
+                                (!raw.is_empty() && !raw.chars().any(char::is_control))
+                                    .then_some(raw)
+                            });
+                        insert.map(|value| {
+                            Action::publish(AppMessage::Editor(Message::Insert(value))).and_capture()
+                        })
+                    }
                     _ => None,
                 }
             }

@@ -12,7 +12,7 @@ use typst_embed::{PageImageOptions, Project, RenderEnvironment, render_page_imag
 pub use sidecar::SidecarBackend;
 pub use toolchain::{
     DiscoveryOptions, ToolchainError, ToolchainSource, TypstToolchain, discover, install_latest,
-    probe,
+    latest_release_version, probe,
 };
 
 #[derive(Debug, Clone)]
@@ -181,6 +181,20 @@ impl ProductionBackend {
         match self {
             Self::Sidecar(backend) => Some(backend.toolchain()),
             Self::InProcess(_) => None,
+        }
+    }
+
+    pub fn compile_preview_progressive(
+        &mut self,
+        req: CompileReq,
+        on_partial: impl FnMut(PreviewEvent),
+    ) -> Result<PreviewEvent, TypstError> {
+        match self {
+            Self::Sidecar(backend) => backend.compile_preview_progressive(req, on_partial),
+            Self::InProcess(backend) => {
+                let event = backend.compile_preview(req)?;
+                Ok(event)
+            }
         }
     }
 }

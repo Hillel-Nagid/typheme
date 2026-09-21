@@ -77,6 +77,8 @@ pub enum Message {
     PreferencesTheme(usize),
     PreferencesTypstPath(String),
     PreferencesToggleAutosave,
+    PreferencesToggleInstallUpdates,
+    PreferencesCheckTypstUpdates,
     PreferencesCancel,
     PreferencesApply,
 }
@@ -138,6 +140,17 @@ pub enum DrawerMode {
     Labels,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypstUpdateUi {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    UpdateAvailable,
+    Installing,
+    Failed,
+}
+
 pub struct Chrome {
     pub palette: Palette,
     pub tabs: Vec<String>,
@@ -178,6 +191,9 @@ pub struct Chrome {
     pub preferences_theme: usize,
     pub preferences_typst_path: String,
     pub preferences_autosave: bool,
+    pub preferences_typst_version: String,
+    pub preferences_install_updates: bool,
+    pub preferences_typst_update: TypstUpdateUi,
     pub find_case_sensitive: bool,
 }
 
@@ -1179,17 +1195,50 @@ pub fn preferences_window(chrome: &Chrome) -> Element<'static, AppMessage> {
             .spacing(10)
             .into()
         }
-        3 => column![
-            text("Typst executable override")
+        3 => {
+            let update_label = match chrome.preferences_typst_update {
+                TypstUpdateUi::Idle => "Check for updates".to_owned(),
+                TypstUpdateUi::Checking => "Checking…".to_owned(),
+                TypstUpdateUi::UpToDate => "Up to date — check again".to_owned(),
+                TypstUpdateUi::UpdateAvailable => "Update available — install now".to_owned(),
+                TypstUpdateUi::Installing => "Installing…".to_owned(),
+                TypstUpdateUi::Failed => "Update failed — retry".to_owned(),
+            };
+            column![
+                text(format!(
+                    "Active toolchain: Typst {} · LSP paired",
+                    if chrome.preferences_typst_version.is_empty() {
+                        "unknown"
+                    } else {
+                        chrome.preferences_typst_version.as_str()
+                    }
+                ))
                 .size(FONT_SIZE_UI)
-                .color(p.text_secondary),
-            text_input("Leave empty to use discovered Typst", &chrome.preferences_typst_path)
-                .on_input(|value| AppMessage::Chrome(Message::PreferencesTypstPath(value)))
-                .padding([5, 8]),
-            ghost_button("Choose Typst…", Message::ChooseToolchain, p),
-        ]
-        .spacing(10)
-        .into(),
+                .color(p.text_primary),
+                text("Typst executable override")
+                    .size(FONT_SIZE_UI)
+                    .color(p.text_secondary),
+                text_input("Leave empty to use discovered Typst", &chrome.preferences_typst_path)
+                    .on_input(|value| AppMessage::Chrome(Message::PreferencesTypstPath(value)))
+                    .padding([5, 8]),
+                ghost_button("Choose Typst…", Message::ChooseToolchain, p),
+                ghost_button_owned(update_label, Message::PreferencesCheckTypstUpdates, p),
+                ghost_button_owned(
+                    if chrome.preferences_install_updates {
+                        "When updates exist, install and use: On".into()
+                    } else {
+                        "When updates exist, install and use: Off".into()
+                    },
+                    Message::PreferencesToggleInstallUpdates,
+                    p,
+                ),
+                text("Updates are opt-in. Typheme never silently upgrades Typst.")
+                    .size(FONT_SIZE_UI)
+                    .color(p.text_mute),
+            ]
+            .spacing(10)
+            .into()
+        }
         _ => column![
             ghost_button_owned(
                 if chrome.preferences_autosave {

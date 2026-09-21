@@ -7,19 +7,22 @@ use std::time::Duration;
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::window;
 use iced::{Element, Size, Subscription, Task, Theme, clipboard, keyboard};
+use iced::futures::StreamExt;
 
 use iced::widget::Id;
 use iced::widget::operation;
 use iced::widget::scrollable::AbsoluteOffset;
 use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
-    SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest, probe,
+    SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest,
+    latest_release_version, probe,
 };
 
 use typheme_ui::{
     Chrome, ChromeAction, ChromeMessage, DiagRow, DrawerMode, EDITOR_SCROLL_ID, EditorCanvas,
     EditorMessage, MenuId, Message as UiMessage, Mode, PANE_MIN, PREVIEW_SCROLL_ID, Palette,
-    PreviewCanvas, PreviewMessage, chrome_view, find_bar, first_command, iced_theme,
+    PreviewCanvas, PreviewMessage, SPACE_WINDOW_INSET, TypstUpdateUi, chrome_view, find_bar,
+    first_command, iced_theme,
 };
 
 const SAMPLE: &str = include_str!("../../../samples/bilingual-article.typ");
@@ -142,12 +145,14 @@ struct App {
     split: f32,
     drawer_width: f32,
     window_width: f32,
-    split_drag: bool,
-    drawer_drag: bool,
+    split_drag: Option<(Option<f32>, f32)>,
+    drawer_drag: Option<(Option<f32>, f32)>,
+    preview_nav_lock: bool,
     preferences: Preferences,
     preferences_dialog: PreferencesDialog,
     main_window: Option<window::Id>,
     preferences_window: Option<window::Id>,
+    typst_update: TypstUpdateState,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +180,26 @@ enum Message {
     MainWindowOpened(window::Id),
     PreferencesWindowOpened(window::Id),
     WindowClosed(window::Id),
+    TypstUpdateChecked(Result<TypstUpdateOutcome, String>),
+    TypstInstalled(Result<TypstToolchain, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TypstUpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    UpdateAvailable,
+    Installing,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct TypstUpdateOutcome {
+    #[allow(dead_code)]
+    latest: String,
+    newer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -294,12 +319,14 @@ impl App {
             split: 0.55,
             drawer_width: 220.0,
             window_width: 1280.0,
-            split_drag: false,
-            drawer_drag: false,
+            split_drag: None,
+            drawer_drag: None,
+            preview_nav_lock: false,
             preferences: Preferences::default(),
             preferences_dialog: PreferencesDialog::default(),
             main_window: None,
             preferences_window: None,
+            typst_update: TypstUpdateState::Idle,
         };
         app.apply_preferences();
         if let Some(path) = app.document().path.clone() {
@@ -574,12 +601,14 @@ impl App {
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PrevPage)) => {
                 if self.document_mut().preview.prev_page() {
+                    self.preview_nav_lock = true;
                     self.sync_preview();
                     return self.ensure_preview_page_visible();
                 }
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::NextPage)) => {
                 if self.document_mut().preview.next_page() {
+                    self.preview_nav_lock = true;
                     self.sync_preview();
                     return self.ensure_preview_page_visible();
                 }
@@ -669,6 +698,7 @@ impl App {
                 self.diagnostic_selected = 0;
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::JumpDiagnostic(offset))) => {
+                self.diagnostics_focused = false;
                 if let Some(index) = self
                     .diagnostic_listing()
                     .iter()
@@ -721,6 +751,19 @@ impl App {
                 self.preferences_dialog.draft.autosave =
                     !self.preferences_dialog.draft.autosave;
             }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleInstallUpdates)) => {
+                self.preferences_dialog.draft.typst_install_updates =
+                    !self.preferences_dialog.draft.typst_install_updates;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesCheckTypstUpdates)) => {
+                self.preferences.typst_install_updates =
+                    self.preferences_dialog.draft.typst_install_updates;
+                return match self.typst_update {
+                    TypstUpdateState::UpdateAvailable => self.install_typst_update(),
+                    TypstUpdateState::Checking | TypstUpdateState::Installing => Task::none(),
+                    _ => self.check_typst_updates(),
+                };
+            }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesCancel)) => {
                 return self.close_preferences();
             }
@@ -770,9 +813,15 @@ impl App {
                 self.preview_canvas
                     .set_viewport(offset_y, viewport_w, viewport_h);
                 let page = self.preview_canvas.active_page_for_offset(offset_y);
-                self.document_mut()
-                    .preview
-                    .set_active_page_from_viewport(page);
+                if self.preview_nav_lock {
+                    if page == self.document().preview.page {
+                        self.preview_nav_lock = false;
+                    }
+                } else {
+                    self.document_mut()
+                        .preview
+                        .set_active_page_from_viewport(page);
+                }
                 self.sync_preview();
             }
             Message::Ui(UiMessage::Preview(PreviewMessage::JumpToSource(offset))) => {
@@ -905,23 +954,7 @@ impl App {
             }
             Message::WindowTarget(_, None) => {}
             Message::ToolchainReady(Ok(toolchain)) => {
-                self.typst_version = toolchain.version.clone();
-                self.lsp = LspClient::start(&toolchain.executable, &toolchain.version).ok();
-                self.lsp_pair = self.lsp.as_ref().map_or_else(
-                    || "LSP unavailable".into(),
-                    |client| client.pair_identity.clone(),
-                );
-                match SidecarBackend::new(toolchain) {
-                    Ok(sidecar) => {
-                        self.backend = Arc::new(Mutex::new(ProductionBackend::Sidecar(sidecar)));
-                        self.sync_lsp();
-                        return Task::batch([
-                            self.schedule_compile(Duration::ZERO),
-                            Self::poll_diagnostics_task(),
-                        ]);
-                    }
-                    Err(error) => self.compile_error = Some(error.to_string()),
-                }
+                return self.apply_toolchain(toolchain);
             }
             Message::ToolchainReady(Err(error)) => {
                 self.typst_version = "embedded fallback".into();
@@ -950,6 +983,7 @@ impl App {
                 {
                     self.sync_editor();
                 }
+                return Self::poll_diagnostics_task();
             }
             Message::WritingChecked {
                 draft_id,
@@ -989,8 +1023,37 @@ impl App {
                 }
                 return task;
             }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragStart)) => {
+                self.split_drag = Some((None, self.split));
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDrag(x))) => {
+                if let Some((anchor, start)) = self.split_drag {
+                    let anchor = anchor.unwrap_or(x);
+                    self.split_drag = Some((Some(anchor), start));
+                    let width = self.split_content_width();
+                    let delta = (x - anchor) / width;
+                    self.split = self.clamp_split(start + delta);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragEnd)) => {
+                self.split_drag = None;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeStart)) => {
+                self.drawer_drag = Some((None, self.drawer_width));
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdge(x))) => {
+                if let Some((anchor, start)) = self.drawer_drag {
+                    let anchor = anchor.unwrap_or(x);
+                    self.drawer_drag = Some((Some(anchor), start));
+                    self.drawer_width = (start + (x - anchor)).clamp(160.0, 380.0);
+                }
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeEnd)) => {
+                self.drawer_drag = None;
+            }
             Message::Resized(size) => {
                 self.window_width = size.width.max(1.0);
+                self.split = self.clamp_split(self.split);
             }
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
@@ -1006,27 +1069,27 @@ impl App {
                 }
                 return iced::exit();
             }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragStart)) => {
-                self.split_drag = true;
-            }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDrag(x))) => {
-                if self.split_drag {
-                    self.split = (x / self.window_width).clamp(0.28, 0.72);
+            Message::TypstUpdateChecked(Ok(outcome)) => {
+                self.typst_update = if outcome.newer {
+                    TypstUpdateState::UpdateAvailable
+                } else {
+                    TypstUpdateState::UpToDate
+                };
+                if outcome.newer && self.preferences.typst_install_updates {
+                    return self.install_typst_update();
                 }
             }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::SplitDragEnd)) => {
-                self.split_drag = false;
+            Message::TypstUpdateChecked(Err(error)) => {
+                self.typst_update = TypstUpdateState::Failed;
+                self.compile_error = Some(error);
             }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeStart)) => {
-                self.drawer_drag = true;
+            Message::TypstInstalled(Ok(toolchain)) => {
+                self.typst_update = TypstUpdateState::Idle;
+                return self.apply_toolchain(toolchain);
             }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdge(x))) => {
-                if self.drawer_drag {
-                    self.drawer_width = x.clamp(160.0, 380.0);
-                }
-            }
-            Message::Ui(UiMessage::Chrome(ChromeMessage::DrawerEdgeEnd)) => {
-                self.drawer_drag = false;
+            Message::TypstInstalled(Err(error)) => {
+                self.typst_update = TypstUpdateState::Failed;
+                self.compile_error = Some(error);
             }
         }
         Task::none()
@@ -1129,6 +1192,12 @@ impl App {
             }
             EditorMessage::OpenFind => {
                 return self.open_find(false);
+            }
+            EditorMessage::OpenDocument => {
+                return self.open_document();
+            }
+            EditorMessage::SaveDocument => {
+                return self.save_document(false);
             }
             EditorMessage::Scrolled { .. } => {}
         }
@@ -1312,34 +1381,54 @@ impl App {
         let assets = self.document().assets.clone();
         let backend = Arc::clone(&self.backend);
         let latest_generation = Arc::clone(&self.latest_generation);
-        Task::perform(
-            async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                if latest_generation.load(Ordering::Acquire) != generation {
-                    return Ok(PreviewEvent {
-                        generation,
-                        pages: Vec::new(),
-                        diagnostics: Vec::new(),
-                        source_regions: Vec::new(),
-                    });
-                }
-                tokio::task::spawn_blocking(move || {
-                    backend
-                        .lock()
-                        .map_err(|_| "Typst backend lock was poisoned".to_owned())?
-                        .compile_preview(CompileReq {
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        tokio::task::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if latest_generation.load(Ordering::Acquire) != generation {
+                let _ = tx.unbounded_send(Ok(PreviewEvent {
+                    generation,
+                    pages: Vec::new(),
+                    diagnostics: Vec::new(),
+                    source_regions: Vec::new(),
+                }));
+                return;
+            }
+            let tx_partial = tx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut guard = backend
+                    .lock()
+                    .map_err(|_| "Typst backend lock was poisoned".to_owned())?;
+                guard
+                    .compile_preview_progressive(
+                        CompileReq {
                             source,
                             generation,
                             assets,
-                        })
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(|error| format!("preview worker failed: {error}"))?
-            },
-            Message::PreviewCompiled,
+                        },
+                        |partial| {
+                            if latest_generation.load(Ordering::Acquire) == generation {
+                                let _ = tx_partial.unbounded_send(Ok(partial));
+                            }
+                        },
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| format!("preview worker failed: {error}"));
+            match result {
+                Ok(Ok(event)) => {
+                    let _ = tx.unbounded_send(Ok(event));
+                }
+                Ok(Err(error)) | Err(error) => {
+                    let _ = tx.unbounded_send(Err(error));
+                }
+            }
+        });
+        Task::run(
+            rx.map(Message::PreviewCompiled),
+            |message| message,
         )
     }
 
@@ -1466,9 +1555,86 @@ impl App {
 
     fn toggle_diagnostics(&mut self) -> Task<Message> {
         self.diagnostics_open = !self.diagnostics_open;
-        self.diagnostics_focused = self.diagnostics_open;
+        // Keep editor keyboard live while the drawer is open; only arrow/Enter
+        // routing uses diagnostics_focused after the user focuses the list.
+        if !self.diagnostics_open {
+            self.diagnostics_focused = false;
+        }
         self.menu = None;
         Task::none()
+    }
+
+    fn split_content_width(&self) -> f32 {
+        let inset = SPACE_WINDOW_INSET * 2.0;
+        let drawer = if self.drawer.is_some() && !self.focus_mode {
+            self.drawer_width + 6.0
+        } else {
+            0.0
+        };
+        (self.window_width - inset - drawer).max(PANE_MIN * 2.0)
+    }
+
+    fn clamp_split(&self, split: f32) -> f32 {
+        let width = self.split_content_width();
+        let min_ratio = (PANE_MIN / width).clamp(0.2, 0.45);
+        let max_ratio = (1.0 - min_ratio).clamp(0.55, 0.8);
+        split.clamp(min_ratio, max_ratio)
+    }
+
+    fn apply_toolchain(&mut self, toolchain: TypstToolchain) -> Task<Message> {
+        self.typst_version = toolchain.version.clone();
+        self.lsp = LspClient::start(&toolchain.executable, &toolchain.version).ok();
+        self.lsp_pair = self.lsp.as_ref().map_or_else(
+            || "LSP unavailable".into(),
+            |client| client.pair_identity.clone(),
+        );
+        match SidecarBackend::new(toolchain) {
+            Ok(sidecar) => {
+                self.backend = Arc::new(Mutex::new(ProductionBackend::Sidecar(sidecar)));
+                self.sync_lsp();
+                Task::batch([
+                    self.schedule_compile(Duration::ZERO),
+                    Self::poll_diagnostics_task(),
+                ])
+            }
+            Err(error) => {
+                self.compile_error = Some(error.to_string());
+                Task::none()
+            }
+        }
+    }
+
+    fn check_typst_updates(&mut self) -> Task<Message> {
+        self.typst_update = TypstUpdateState::Checking;
+        let current = self.typst_version.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    latest_release_version().map(|latest| {
+                        let newer = version_is_newer(&latest, &current);
+                        TypstUpdateOutcome { latest, newer }
+                    })
+                })
+                .await
+                .map_err(|error| format!("update check worker failed: {error}"))?
+                .map_err(|error| error.to_string())
+            },
+            Message::TypstUpdateChecked,
+        )
+    }
+
+    fn install_typst_update(&mut self) -> Task<Message> {
+        self.typst_update = TypstUpdateState::Installing;
+        let root = DiscoveryOptions::default().managed_root;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || install_latest(&root))
+                    .await
+                    .map_err(|error| format!("install worker failed: {error}"))?
+                    .map_err(|error| error.to_string())
+            },
+            Message::TypstInstalled,
+        )
     }
 
     fn jump_selected_diagnostic(&mut self) -> Task<Message> {
@@ -1884,6 +2050,16 @@ impl App {
                     .typst_path_override
                     .clone(),
                 preferences_autosave: self.preferences_dialog.draft.autosave,
+                preferences_typst_version: self.typst_version.clone(),
+                preferences_install_updates: self.preferences_dialog.draft.typst_install_updates,
+                preferences_typst_update: match self.typst_update {
+                    TypstUpdateState::Idle => TypstUpdateUi::Idle,
+                    TypstUpdateState::Checking => TypstUpdateUi::Checking,
+                    TypstUpdateState::UpToDate => TypstUpdateUi::UpToDate,
+                    TypstUpdateState::UpdateAvailable => TypstUpdateUi::UpdateAvailable,
+                    TypstUpdateState::Installing => TypstUpdateUi::Installing,
+                    TypstUpdateState::Failed => TypstUpdateUi::Failed,
+                },
                 find_case_sensitive: self.document().find.case_sensitive,
             },
             self.editor.view(),
@@ -1949,6 +2125,16 @@ impl App {
                 .typst_path_override
                 .clone(),
             preferences_autosave: self.preferences_dialog.draft.autosave,
+            preferences_typst_version: self.typst_version.clone(),
+            preferences_install_updates: self.preferences_dialog.draft.typst_install_updates,
+            preferences_typst_update: match self.typst_update {
+                TypstUpdateState::Idle => TypstUpdateUi::Idle,
+                TypstUpdateState::Checking => TypstUpdateUi::Checking,
+                TypstUpdateState::UpToDate => TypstUpdateUi::UpToDate,
+                TypstUpdateState::UpdateAvailable => TypstUpdateUi::UpdateAvailable,
+                TypstUpdateState::Installing => TypstUpdateUi::Installing,
+                TypstUpdateState::Failed => TypstUpdateUi::Failed,
+            },
             find_case_sensitive: false,
         }
     }
@@ -1978,6 +2164,20 @@ impl App {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::PollExternalOpen),
         ])
     }
+}
+
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let parse = |value: &str| -> Vec<u64> {
+        value
+            .trim()
+            .split(|ch: char| !ch.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    };
+    let latest = parse(latest);
+    let current = parse(current);
+    latest > current
 }
 
 fn read_clipboard() -> ClipboardPayload {

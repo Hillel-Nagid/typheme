@@ -107,10 +107,14 @@ impl SidecarBackend {
         Ok(())
     }
 
-    /// Wait until Typst finishes writing every page. Returning on the first page
-    /// truncates long documents (e.g. summary.typ) to a partial page list.
-    fn wait_for_pages(&mut self) -> Result<Vec<PagePixmap>, TypstError> {
-        let deadline = Instant::now() + Duration::from_secs(120);
+    /// Wait until at least `min_pages` exist and the count has been stable briefly.
+    fn wait_for_min_pages(
+        &mut self,
+        min_pages: usize,
+        stable_for: Duration,
+        deadline_in: Duration,
+    ) -> Result<Vec<PagePixmap>, TypstError> {
+        let deadline = Instant::now() + deadline_in;
         let mut last_count = 0usize;
         let mut stable_since = None::<Instant>;
         loop {
@@ -124,10 +128,10 @@ impl SidecarBackend {
             }
             let pages = read_pages(&self.root)?;
             let count = pages.len();
-            if count > 0 {
+            if count >= min_pages {
                 if count == last_count {
                     let since = stable_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(250) {
+                    if since.elapsed() >= stable_for {
                         return Ok(pages);
                     }
                 } else {
@@ -136,12 +140,21 @@ impl SidecarBackend {
                 }
             }
             if Instant::now() >= deadline {
+                if count >= min_pages {
+                    return Ok(pages);
+                }
                 return Err(TypstError::Process(format!(
                     "Typst watch timed out waiting for page vectors (saw {last_count} pages)"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Wait until Typst finishes writing every page. Returning on the first page
+    /// truncates long documents (e.g. summary.typ) to a partial page list.
+    fn wait_for_pages(&mut self) -> Result<Vec<PagePixmap>, TypstError> {
+        self.wait_for_min_pages(1, Duration::from_millis(120), Duration::from_secs(120))
     }
 
     fn compile_pages_once(&self) -> Result<Vec<PagePixmap>, TypstError> {
@@ -240,6 +253,44 @@ impl TypstBackend for SidecarBackend {
             ));
         }
         Ok(req.dest)
+    }
+}
+
+impl SidecarBackend {
+    /// Emit a first-page preview quickly, then a full page set when ready.
+    pub fn compile_preview_progressive(
+        &mut self,
+        req: CompileReq,
+        mut on_partial: impl FnMut(PreviewEvent),
+    ) -> Result<PreviewEvent, TypstError> {
+        self.clear_pages()?;
+        self.write_assets(&req.assets)?;
+        self.write_source(&req.source)?;
+        self.ensure_watcher()?;
+        if let Ok(pages) =
+            self.wait_for_min_pages(1, Duration::from_millis(40), Duration::from_secs(12))
+            && !pages.is_empty()
+        {
+            let source_regions = approximate_source_regions(&req.source, &pages);
+            on_partial(PreviewEvent {
+                generation: req.generation,
+                pages,
+                diagnostics: Vec::new(),
+                source_regions,
+            });
+        }
+        let pages = self.compile_pages_once().or_else(|error| {
+            self.wait_for_pages().map_err(|wait_error| {
+                TypstError::Process(format!("{error}; watch fallback: {wait_error}"))
+            })
+        })?;
+        let source_regions = approximate_source_regions(&req.source, &pages);
+        Ok(PreviewEvent {
+            generation: req.generation,
+            pages,
+            diagnostics: Vec::new(),
+            source_regions,
+        })
     }
 }
 

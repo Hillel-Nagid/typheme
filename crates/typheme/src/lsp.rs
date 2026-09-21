@@ -307,12 +307,14 @@ fn parse_short_diagnostics(stderr: &str) -> Vec<WireDiagnostic> {
                     (prefix, 1, message)
                 } else if let Some((prefix, message)) = line.split_once(": warning: ") {
                     (prefix, 2, message)
+                } else if let Some((prefix, message)) = line.split_once(": hint: ") {
+                    (prefix, 2, message)
                 } else {
                     return None;
                 };
             let (prefix, column) = prefix.rsplit_once(':')?;
-            let (_, line) = prefix.rsplit_once(':')?;
-            let line = line.parse::<u32>().ok()?.saturating_sub(1);
+            let (_, line_no) = prefix.rsplit_once(':')?;
+            let line = line_no.parse::<u32>().ok()?.saturating_sub(1);
             let column = column.parse::<u32>().ok()?.saturating_sub(1);
             Some(WireDiagnostic {
                 range: WireRange::point(line, column),
@@ -447,6 +449,18 @@ mod tests {
         assert_eq!(utf16_position_to_char(text, 0, 1), 1);
         assert_eq!(utf16_position_to_char(text, 0, 3), 2);
         assert_eq!(utf16_position_to_char(text, 1, 2), 6);
+    }
+
+    #[test]
+    fn parses_warning_and_hint_diagnostics() {
+        let diagnostics = parse_short_diagnostics(
+            "main.typ:12:1: warning: `plus.circle` is deprecated; prefer `plus.o`\n\
+             main.typ:20:3: hint: use a space\n",
+        );
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].severity, Some(2));
+        assert!(diagnostics[0].message.contains("plus.circle"));
+        assert_eq!(diagnostics[1].severity, Some(2));
     }
 
     #[test]

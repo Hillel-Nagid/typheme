@@ -13,11 +13,11 @@ pub enum Message {
 
 pub use chrome::{
     Action as ChromeAction, Chrome, DiagRow, DrawerMode, MenuId, Message as ChromeMessage,
-    find_bar, first_command, preferences_window, view as chrome_view,
+    TypstUpdateUi, find_bar, first_command, preferences_window, view as chrome_view,
 };
 pub use editor_canvas::{
     EDITOR_SCROLL_ID, EditorCanvas, Message as EditorMessage, scroll_offset_for_rect,
 };
 pub use preview_canvas::{Message as PreviewMessage, PREVIEW_SCROLL_ID, PreviewCanvas};
 pub use theme::iced_theme;
-pub use tokens::{Mode, PANE_MIN, Palette};
+pub use tokens::{Mode, PANE_MIN, Palette, SPACE_WINDOW_INSET};

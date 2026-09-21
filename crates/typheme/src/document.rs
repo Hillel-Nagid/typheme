@@ -137,9 +137,20 @@ impl Document {
         let Some(range) = self.find.matches.get(self.find.current).cloned() else {
             return false;
         };
-        self.session.move_to(range.start, false);
-        self.session.move_to(range.end, true);
-        self.session.insert(replacement);
+        let matched = self.session.buffer().slice(range.clone());
+        let query_ok = if self.find.case_sensitive {
+            matched == self.find.query
+        } else {
+            matched.eq_ignore_ascii_case(&self.find.query)
+        };
+        if !query_ok {
+            let query = self.find.query.clone();
+            self.update_find(query);
+            return false;
+        }
+        // Replace the exact matched span — avoid selection round-trips that can
+        // leave stray characters when caret affinity / extras disagree.
+        self.session.replace_range(range.start, range.end, replacement);
         let query = self.find.query.clone();
         self.update_find(query);
         true
@@ -351,6 +362,15 @@ mod tests {
         assert_eq!(document.find.matches, vec![0..4, 11..15]);
         assert!(document.replace_current("עברית"));
         assert_eq!(document.session.buffer().as_text(), "עברית hello שלום");
+    }
+
+    #[test]
+    fn replace_section_three_does_not_leave_stray_chars() {
+        let mut document = Document::from_text("= Section 3\nbody\n", None);
+        document.update_find("Section 3".into());
+        document.find.replacement = "Section Three".into();
+        assert!(document.replace_current("Section Three"));
+        assert_eq!(document.session.buffer().as_text(), "= Section Three\nbody\n");
     }
 
     #[test]

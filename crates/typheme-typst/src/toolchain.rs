@@ -93,6 +93,27 @@ pub fn probe(
     })
 }
 
+pub fn latest_release_version() -> Result<String, ToolchainError> {
+    let mut headers = HeaderMap::new();
+    if let Ok(token) = env::var("GITHUB_TOKEN") {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| ToolchainError::InvalidToken)?;
+        headers.insert(AUTHORIZATION, value);
+    }
+    let client = Client::builder()
+        .user_agent("Typheme/0.1")
+        .default_headers(headers)
+        .build()
+        .map_err(ToolchainError::Http)?;
+    let release = client
+        .get("https://api.github.com/repos/typst/typst/releases/latest")
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(reqwest::blocking::Response::json::<GithubRelease>)
+        .map_err(ToolchainError::Http)?;
+    Ok(release.tag_name.trim_start_matches('v').to_owned())
+}
+
 pub fn install_latest(managed_root: &Path) -> Result<TypstToolchain, ToolchainError> {
     let mut headers = HeaderMap::new();
     if let Ok(token) = env::var("GITHUB_TOKEN") {

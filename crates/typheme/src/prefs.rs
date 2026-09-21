@@ -71,6 +71,7 @@ pub struct Preferences {
     pub preview_fit_width: bool,
     pub follow_caret: bool,
     pub typst_path_override: String,
+    pub typst_install_updates: bool,
     pub autosave: bool,
     pub recent_count: usize,
 }
@@ -90,6 +91,7 @@ impl Default for Preferences {
             preview_fit_width: true,
             follow_caret: true,
             typst_path_override: String::new(),
+            typst_install_updates: false,
             autosave: true,
             recent_count: 12,
         }

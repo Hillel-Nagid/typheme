@@ -255,6 +255,38 @@ impl Session {
         edits
     }
 
+    /// Replace an exact character span (find/replace). Clears multi-occurrence extras.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> Vec<Edit> {
+        let start = start.min(self.buffer.len_chars());
+        let end = end.min(self.buffer.len_chars()).max(start);
+        if start == end && text.is_empty() {
+            return Vec::new();
+        }
+        self.clear_occurrences();
+        self.record_history();
+        let mut edits = Vec::new();
+        if start < end {
+            let deleted = self.buffer.slice(start..end);
+            self.buffer.delete(start..end);
+            edits.push(Edit::Delete {
+                offset: start,
+                text: deleted,
+            });
+        }
+        if !text.is_empty() {
+            self.buffer.insert(start, text);
+            edits.push(Edit::Insert {
+                offset: start,
+                text: text.to_string(),
+            });
+        }
+        self.selection.collapse_to(start + text.chars().count());
+        if !edits.is_empty() {
+            self.changed();
+        }
+        edits
+    }
+
     pub fn delete_backward(&mut self) -> Vec<Edit> {
         if !self.selection.has_range() && self.selection.caret_offset() == 0 {
             return Vec::new();
@@ -459,6 +491,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn replace_range_exact_ascii_span() {
+        let mut session = Session::from_text("= Section 3\n");
+        session.replace_range(2, 11, "Section Three");
+        assert_eq!(session.buffer().as_text(), "= Section Three\n");
     }
 
     #[test]
