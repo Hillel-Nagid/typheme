@@ -64,6 +64,7 @@ pub struct Preferences {
     pub line_height: f32,
     pub tab_width: u8,
     pub word_wrap: bool,
+    pub show_line_numbers: bool,
     pub spellcheck: bool,
     pub spell_he: bool,
     pub spell_en: bool,
@@ -84,6 +85,7 @@ impl Default for Preferences {
             line_height: 1.45,
             tab_width: 4,
             word_wrap: true,
+            show_line_numbers: true,
             spellcheck: false,
             spell_he: true,
             spell_en: true,
@@ -136,6 +138,7 @@ mod tests {
         assert_eq!(prefs.editor_font, EditorFont::SegoeUi);
         assert!((prefs.editor_font_size - 15.0).abs() < f32::EPSILON);
         assert!(!prefs.spellcheck);
+        assert!(prefs.show_line_numbers);
         assert_eq!(prefs.theme, ThemePreference::System);
         assert_eq!(prefs.recent_count, 12);
     }

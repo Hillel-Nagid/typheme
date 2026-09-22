@@ -530,6 +530,39 @@ impl LayoutEngine {
         start..end
     }
 
+    pub(crate) fn source_lines_view(&self, y0: f32, y1: f32) -> Vec<crate::layout::SourceLineSpan> {
+        if self.view.line_chars.is_empty() {
+            return Vec::new();
+        }
+        let (first, last) = self.visible_lines(y0, (y1 - y0).max(1.0));
+        (first..=last)
+            .map(|index| crate::layout::SourceLineSpan {
+                index,
+                top: self.line_top(index),
+                height: self.line_span(index),
+            })
+            .collect()
+    }
+
+    pub(crate) fn source_line_count_view(&self) -> usize {
+        self.view.line_chars.len().max(1)
+    }
+
+    pub(crate) fn source_line_for_offset_view(
+        &self,
+        offset: usize,
+    ) -> Option<crate::layout::SourceLineSpan> {
+        if self.view.line_chars.is_empty() {
+            return None;
+        }
+        let index = self.line_for_char(offset);
+        Some(crate::layout::SourceLineSpan {
+            index,
+            top: self.line_top(index),
+            height: self.line_span(index),
+        })
+    }
+
     fn rebuild_lines(&mut self, text: &str) {
         self.view.line_bytes.clear();
         self.view.line_chars.clear();

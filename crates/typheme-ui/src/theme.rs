@@ -17,7 +17,7 @@ pub fn iced_theme(mode: Mode) -> Theme {
             text: palette.text_primary,
             primary: palette.accent,
             success: palette.accent,
-            warning: palette.frozen,
+            warning: palette.warning,
             danger: palette.danger,
         },
     )

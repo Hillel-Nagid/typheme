@@ -30,6 +30,8 @@ pub struct Palette {
     pub frozen: Color,
     pub frozen_bg: Color,
     pub danger: Color,
+    /// Warning / amber (diagnostic underlines, drawer chips).
+    pub warning: Color,
 }
 
 impl Palette {
@@ -48,6 +50,7 @@ impl Palette {
         frozen: hex(0xA1, 0x62, 0x07),
         frozen_bg: hex(0xFE, 0xF3, 0xC7),
         danger: hex(0xB4, 0x23, 0x18),
+        warning: hex(0xB4, 0x53, 0x09),
     };
 
     pub const DARK: Self = Self {
@@ -65,6 +68,7 @@ impl Palette {
         frozen: hex(0xFB, 0xBF, 0x24),
         frozen_bg: hex(0x42, 0x20, 0x06),
         danger: hex(0xF9, 0x70, 0x66),
+        warning: hex(0xFB, 0xBF, 0x24),
     };
 
     pub fn for_mode(mode: Mode) -> Self {

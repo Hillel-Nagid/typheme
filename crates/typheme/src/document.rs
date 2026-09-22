@@ -78,7 +78,7 @@ impl Document {
             .and_then(|name| name.to_str())
             .unwrap_or("Untitled.typ");
         if self.session.buffer().is_dirty() {
-            format!("{title} •")
+            format!("• {title}")
         } else {
             title.to_owned()
         }

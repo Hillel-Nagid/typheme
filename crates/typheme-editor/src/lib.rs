@@ -17,7 +17,7 @@ pub use buffer::Buffer;
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, ListedDiagnostic, list_diagnostics};
 pub use layout::{
     FrameInput, LayoutEngine, LayoutProblem, ProblemKind, RasterPixmap, ShapedDoc, ShapedGlyph,
-    ShapedLine, TextRect, VisualDirection,
+    ShapedLine, SourceLineSpan, TextRect, VisualDirection,
 };
 pub use modeline::{DocumentSettings, TextDirection, parse_modeline};
 pub use selection::{Affinity, Caret, Selection};

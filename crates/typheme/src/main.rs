@@ -153,6 +153,8 @@ struct App {
     main_window: Option<window::Id>,
     preferences_window: Option<window::Id>,
     typst_update: TypstUpdateState,
+    /// Tab index to close after a successful Save / Save As from the dirty prompt.
+    pending_close_tab: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +166,11 @@ enum Message {
     PdfExported(Result<Option<PathBuf>, String>),
     DocumentOpened(Box<Result<Option<Document>, String>>),
     DocumentSaved(Result<Option<PathBuf>, String>),
+    DirtyCloseChoice {
+        tab: usize,
+        choice: DirtyCloseChoice,
+    },
+    DocumentAutosaved(Result<PathBuf, String>),
     WindowTarget(WindowAction, Option<window::Id>),
     ToolchainReady(Result<TypstToolchain, String>),
     ToolchainChosen(Option<PathBuf>),
@@ -182,6 +189,13 @@ enum Message {
     WindowClosed(window::Id),
     TypstUpdateChecked(Result<TypstUpdateOutcome, String>),
     TypstInstalled(Result<TypstToolchain, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyCloseChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -327,6 +341,7 @@ impl App {
             main_window: None,
             preferences_window: None,
             typst_update: TypstUpdateState::Idle,
+            pending_close_tab: None,
         };
         app.apply_preferences();
         if let Some(path) = app.document().path.clone() {
@@ -438,6 +453,11 @@ impl App {
                     }
                     Key::Named(Named::Enter) if self.document().find.open => {
                         return self.find_step(!shift);
+                    }
+                    Key::Character(value)
+                        if command && !shift && !alt && value.eq_ignore_ascii_case("w") =>
+                    {
+                        return self.close_tab(self.active_document);
                     }
                     Key::Character(value)
                         if command && !shift && !alt && value.eq_ignore_ascii_case("n") =>
@@ -583,6 +603,7 @@ impl App {
             Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleFrozen)) => {
                 self.document_mut().preview.toggle_frozen();
                 self.sync_preview();
+                self.preview_canvas.invalidate_layout();
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::ZoomIn)) => {
                 self.preview_canvas.zoom_in();
@@ -622,6 +643,9 @@ impl App {
                     self.schedule_compile(Duration::ZERO),
                     Self::poll_diagnostics_task(),
                 ]);
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::CloseTab(index))) => {
+                return self.close_tab(index);
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::FindChanged(query))) => {
                 self.document_mut().update_find(query);
@@ -736,6 +760,14 @@ impl App {
             Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleWordWrap)) => {
                 self.preferences_dialog.draft.word_wrap =
                     !self.preferences_dialog.draft.word_wrap;
+            }
+            Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesToggleLineNumbers)) => {
+                self.preferences_dialog.draft.show_line_numbers =
+                    !self.preferences_dialog.draft.show_line_numbers;
+                self.preferences.show_line_numbers =
+                    self.preferences_dialog.draft.show_line_numbers;
+                self.editor
+                    .set_show_line_numbers(self.preferences.show_line_numbers);
             }
             Message::Ui(UiMessage::Chrome(ChromeMessage::PreferencesTheme(index))) => {
                 self.preferences_dialog.draft.theme = match index {
@@ -941,9 +973,40 @@ impl App {
                 self.record_recent(path.clone());
                 self.document_mut().saved(path);
                 self.compile_error = None;
+                if let Some(tab) = self.pending_close_tab.take() {
+                    return self.finish_close_tab(tab);
+                }
             }
-            Message::DocumentSaved(Ok(None)) => {}
-            Message::DocumentSaved(Err(error)) => self.compile_error = Some(error),
+            Message::DocumentSaved(Ok(None)) => {
+                // Save As cancelled — abort pending close.
+                self.pending_close_tab = None;
+            }
+            Message::DocumentSaved(Err(error)) => {
+                self.pending_close_tab = None;
+                self.compile_error = Some(error);
+            }
+            Message::DirtyCloseChoice { tab, choice } => {
+                return match choice {
+                    DirtyCloseChoice::Cancel => Task::none(),
+                    DirtyCloseChoice::Discard => self.finish_close_tab(tab),
+                    DirtyCloseChoice::Save => {
+                        self.pending_close_tab = Some(tab);
+                        if tab != self.active_document {
+                            self.select_document(tab);
+                        }
+                        let force_dialog = self.document().path.is_none();
+                        self.save_document(force_dialog)
+                    }
+                };
+            }
+            Message::DocumentAutosaved(Ok(path)) => {
+                if !path.as_os_str().is_empty() && self.document().path.as_ref() == Some(&path) {
+                    self.document_mut().session.mark_clean();
+                }
+            }
+            Message::DocumentAutosaved(Err(error)) => {
+                self.compile_error = Some(format!("Autosave failed: {error}"));
+            }
             Message::WindowTarget(action, Some(id)) => {
                 return match action {
                     WindowAction::Drag => window::drag(id),
@@ -1343,12 +1406,106 @@ impl App {
         )
     }
 
+    fn close_tab(&mut self, index: usize) -> Task<Message> {
+        if index >= self.documents.len() {
+            return Task::none();
+        }
+        let dirty = self.documents[index].session.buffer().is_dirty();
+        if !dirty {
+            return self.finish_close_tab(index);
+        }
+        let name = self.documents[index]
+            .path
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled.typ")
+            .to_owned();
+        Task::perform(
+            async move {
+                let result = rfd::AsyncMessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("Typheme")
+                    .set_description(format!("Do you want to save changes to {name}?"))
+                    .set_buttons(rfd::MessageButtons::YesNoCancel)
+                    .show()
+                    .await;
+                map_dirty_close_result(result)
+            },
+            move |choice| Message::DirtyCloseChoice { tab: index, choice },
+        )
+    }
+
+    fn finish_close_tab(&mut self, index: usize) -> Task<Message> {
+        if index >= self.documents.len() {
+            return Task::none();
+        }
+        let _ = self.documents[index].remove_draft();
+        self.documents.remove(index);
+        if self.documents.is_empty() {
+            self.documents.push(Document::untitled());
+            self.active_document = 0;
+        } else if self.active_document >= self.documents.len() {
+            self.active_document = self.documents.len() - 1;
+        } else if index < self.active_document {
+            self.active_document -= 1;
+        }
+        self.pending_close_tab = None;
+        self.sync_editor();
+        self.sync_preview();
+        self.sync_lsp();
+        self.schedule_compile(Duration::ZERO)
+    }
+
     fn autosave_task(&self) -> Task<Message> {
         if !self.preferences.autosave {
             return Task::none();
         }
-        let payload = self.document().draft_payload();
-        let version = self.document().session.version();
+        let document = self.document();
+        if !document.session.buffer().is_dirty() {
+            return Task::none();
+        }
+        // Preferences autosave flushes existing on-disk files only.
+        if should_autosave_to_disk(true, document.path.is_some())
+            && let Some(path) = document.path.clone()
+        {
+            let text = document.session.buffer().as_text();
+            let assets = document.assets.clone();
+            let version = document.session.version();
+            let id = document.draft_id.clone();
+            let versions = Arc::clone(&self.draft_versions);
+            if let Ok(mut latest) = versions.lock() {
+                latest.insert(id.clone(), version);
+            }
+            return Task::perform(
+                async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let is_latest = versions
+                        .lock()
+                        .ok()
+                        .and_then(|latest| latest.get(&id).copied())
+                        == Some(version);
+                    if !is_latest {
+                        return Err("superseded".into());
+                    }
+                    let payload = document::SavePayload { path, text, assets };
+                    tokio::task::spawn_blocking(move || payload.write())
+                        .await
+                        .map_err(|error| format!("autosave worker failed: {error}"))?
+                        .map_err(|error| error.to_string())
+                },
+                |result| match result {
+                    Ok(path) => Message::DocumentAutosaved(Ok(path)),
+                    Err(error) if error == "superseded" => {
+                        Message::DocumentAutosaved(Ok(PathBuf::new()))
+                    }
+                    Err(error) => Message::DocumentAutosaved(Err(error)),
+                },
+            );
+        }
+        // Untitled: never flush to a user path; keep a crash-recovery draft only.
+        let payload = document.draft_payload();
+        let version = document.session.version();
         let id = payload.id.clone();
         let versions = Arc::clone(&self.draft_versions);
         if let Ok(mut latest) = versions.lock() {
@@ -1356,7 +1513,7 @@ impl App {
         }
         Task::perform(
             async move {
-                tokio::time::sleep(Duration::from_millis(750)).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 let is_latest = versions
                     .lock()
                     .ok()
@@ -1673,7 +1830,6 @@ impl App {
                 start..end.max(start + 1)
             });
         self.document_mut().session.move_to(range.start, false);
-        self.document_mut().session.move_to(range.end, true);
         self.sync_editor();
         self.editor.flash_range(Some((range.start, range.end)));
         let caret = self.document().session.selection().caret_offset();
@@ -1682,7 +1838,21 @@ impl App {
             self.sync_preview();
         }
         self.diagnostics_focused = false;
+        let scroll = self
+            .editor
+            .scroll_offset_for_flash(range.clone())
+            .map(|offset_y| {
+                operation::scroll_to(
+                    Id::new(EDITOR_SCROLL_ID),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(offset_y),
+                    },
+                )
+            })
+            .unwrap_or_else(Task::none);
         Task::batch([
+            scroll,
             self.ensure_caret_visible(),
             self.ensure_preview_highlight_visible(),
             Task::perform(
@@ -1791,6 +1961,7 @@ impl App {
         };
         self.editor
             .set_color(Palette::for_mode(self.mode).text_primary);
+        self.editor.set_palette(Palette::for_mode(self.mode));
     }
 
     fn apply_preferences(&mut self) {
@@ -1801,6 +1972,8 @@ impl App {
             .set_font_size(self.preferences.editor_font_size);
         self.editor
             .set_line_height_ratio(self.preferences.line_height);
+        self.editor
+            .set_show_line_numbers(self.preferences.show_line_numbers);
         if self.preferences.preview_fit_width {
             self.preview_canvas.reset_zoom();
             self.preview_canvas.invalidate_layout();
@@ -1842,6 +2015,7 @@ impl App {
             }
             ChromeAction::Save => self.save_document(false),
             ChromeAction::SaveAs => self.save_document(true),
+            ChromeAction::Close => self.close_tab(self.active_document),
             ChromeAction::ExportPdf => self.export_pdf(),
             ChromeAction::Exit => self.window_target(WindowAction::Close),
             ChromeAction::Undo => self.update(Message::Ui(UiMessage::Editor(EditorMessage::Undo))),
@@ -1870,6 +2044,14 @@ impl App {
                 self.update(Message::Ui(UiMessage::Chrome(ChromeMessage::ToggleLabels)))
             }
             ChromeAction::ToggleDiagnostics => self.toggle_diagnostics(),
+            ChromeAction::ToggleLineNumbers => {
+                self.preferences.show_line_numbers = !self.preferences.show_line_numbers;
+                self.preferences_dialog.draft.show_line_numbers =
+                    self.preferences.show_line_numbers;
+                self.editor
+                    .set_show_line_numbers(self.preferences.show_line_numbers);
+                Task::none()
+            }
             ChromeAction::ZoomIn => {
                 self.preview_canvas.zoom_in();
                 self.preview_canvas.invalidate_layout();
@@ -2039,6 +2221,7 @@ impl App {
                 preferences_font_size: self.preferences_dialog.font_size_text.clone(),
                 preferences_spellcheck: self.preferences_dialog.draft.spellcheck,
                 preferences_word_wrap: self.preferences_dialog.draft.word_wrap,
+                preferences_show_line_numbers: self.preferences.show_line_numbers,
                 preferences_theme: match self.preferences_dialog.draft.theme {
                     ThemePreference::System => 0,
                     ThemePreference::Light => 1,
@@ -2114,6 +2297,7 @@ impl App {
             preferences_font_size: self.preferences_dialog.font_size_text.clone(),
             preferences_spellcheck: self.preferences_dialog.draft.spellcheck,
             preferences_word_wrap: self.preferences_dialog.draft.word_wrap,
+            preferences_show_line_numbers: self.preferences_dialog.draft.show_line_numbers,
             preferences_theme: match self.preferences_dialog.draft.theme {
                 ThemePreference::System => 0,
                 ThemePreference::Light => 1,
@@ -2164,6 +2348,18 @@ impl App {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::PollExternalOpen),
         ])
     }
+}
+
+fn map_dirty_close_result(result: rfd::MessageDialogResult) -> DirtyCloseChoice {
+    match result {
+        rfd::MessageDialogResult::Yes => DirtyCloseChoice::Save,
+        rfd::MessageDialogResult::No => DirtyCloseChoice::Discard,
+        _ => DirtyCloseChoice::Cancel,
+    }
+}
+
+fn should_autosave_to_disk(autosave_enabled: bool, has_path: bool) -> bool {
+    autosave_enabled && has_path
 }
 
 fn version_is_newer(latest: &str, current: &str) -> bool {
@@ -2297,6 +2493,30 @@ mod tests {
             "expected sample typ file to be openable: {}",
             sample.display()
         );
+    }
+
+    #[test]
+    fn dirty_close_maps_dialog_buttons() {
+        assert_eq!(
+            map_dirty_close_result(rfd::MessageDialogResult::Yes),
+            DirtyCloseChoice::Save
+        );
+        assert_eq!(
+            map_dirty_close_result(rfd::MessageDialogResult::No),
+            DirtyCloseChoice::Discard
+        );
+        assert_eq!(
+            map_dirty_close_result(rfd::MessageDialogResult::Cancel),
+            DirtyCloseChoice::Cancel
+        );
+    }
+
+    #[test]
+    fn autosave_targets_existing_paths_only() {
+        assert!(should_autosave_to_disk(true, true));
+        assert!(!should_autosave_to_disk(true, false));
+        assert!(!should_autosave_to_disk(false, true));
+        assert!(!should_autosave_to_disk(false, false));
     }
 
     #[test]

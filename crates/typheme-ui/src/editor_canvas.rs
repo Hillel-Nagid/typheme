@@ -11,11 +11,12 @@ use iced::widget::{Action, Canvas, Id, scrollable};
 use iced::{Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use typheme_editor::{
-    Caret, Diagnostic, FrameInput, LayoutEngine, Selection, TextRect, VisualDirection,
+    Caret, Diagnostic, DiagnosticSeverity, FrameInput, LayoutEngine, Selection, TextRect,
+    VisualDirection,
 };
 
 use crate::Message as AppMessage;
-use crate::tokens::FONT_SIZE_EDITOR;
+use crate::tokens::{FONT_SIZE_EDITOR, Palette};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -87,6 +88,15 @@ pub struct EditorCanvas {
     spelling_issues: Vec<Range<usize>>,
     find_matches: Vec<Range<usize>>,
     color: Color,
+    danger: Color,
+    warning: Color,
+    text_mute: Color,
+    text_faint: Color,
+    hairline: Color,
+    frozen_bg: Color,
+    accent: Color,
+    paper_gutter: Color,
+    show_line_numbers: bool,
     font_size: f32,
     engine: RefCell<LayoutEngine>,
     cache: Cache,
@@ -101,6 +111,7 @@ pub struct EditorCanvas {
 
 impl EditorCanvas {
     pub fn new(text: impl Into<String>, color: Color) -> Self {
+        let palette = Palette::LIGHT;
         Self {
             text: text.into(),
             selection: Selection::caret(0),
@@ -109,6 +120,15 @@ impl EditorCanvas {
             spelling_issues: Vec::new(),
             find_matches: Vec::new(),
             color,
+            danger: palette.danger,
+            warning: palette.warning,
+            text_mute: palette.text_mute,
+            text_faint: palette.text_faint,
+            hairline: palette.hairline,
+            frozen_bg: palette.frozen_bg,
+            accent: palette.accent,
+            paper_gutter: gutter_paper(palette),
+            show_line_numbers: true,
             font_size: FONT_SIZE_EDITOR,
             engine: RefCell::new(LayoutEngine::new()),
             cache: Cache::new(),
@@ -197,6 +217,36 @@ impl EditorCanvas {
         }
     }
 
+    pub fn set_palette(&mut self, palette: Palette) {
+        let gutter = gutter_paper(palette);
+        let changed = self.danger != palette.danger
+            || self.warning != palette.warning
+            || self.text_mute != palette.text_mute
+            || self.text_faint != palette.text_faint
+            || self.hairline != palette.hairline
+            || self.frozen_bg != palette.frozen_bg
+            || self.accent != palette.accent
+            || self.paper_gutter != gutter;
+        self.danger = palette.danger;
+        self.warning = palette.warning;
+        self.text_mute = palette.text_mute;
+        self.text_faint = palette.text_faint;
+        self.hairline = palette.hairline;
+        self.frozen_bg = palette.frozen_bg;
+        self.accent = palette.accent;
+        self.paper_gutter = gutter;
+        if changed {
+            self.cache.clear();
+        }
+    }
+
+    pub fn set_show_line_numbers(&mut self, show: bool) {
+        if self.show_line_numbers != show {
+            self.show_line_numbers = show;
+            self.cache.clear();
+        }
+    }
+
     pub fn set_viewport(&mut self, offset_y: f32, viewport_h: f32) {
         // Integer scroll keeps the raster origin on device pixels.
         let offset_y = offset_y.max(0.0).floor();
@@ -234,7 +284,7 @@ impl EditorCanvas {
     }
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
-        let width = self.last_width.get().max(1.0);
+        let width = self.layout_width(self.last_width.get());
         self.engine.borrow_mut().move_visual(
             FrameInput {
                 text: &self.text,
@@ -248,7 +298,7 @@ impl EditorCanvas {
     }
 
     pub fn move_vertical(&self, caret: Caret, lines: i32) -> Caret {
-        let width = self.last_width.get().max(1.0);
+        let width = self.layout_width(self.last_width.get());
         let x = match self.vertical_goal_x.get() {
             Some(x) => x,
             None => {
@@ -285,7 +335,7 @@ impl EditorCanvas {
     /// If the caret is outside the visible viewport, returns the absolute Y
     /// scroll offset that brings it back into view (with a small margin).
     pub fn scroll_offset_for_caret(&self, caret: Caret) -> Option<f32> {
-        let width = self.last_width.get().max(1.0);
+        let width = self.layout_width(self.last_width.get());
         let vh = self.viewport_height.get();
         if vh <= 1.0 {
             return None;
@@ -302,6 +352,30 @@ impl EditorCanvas {
         scroll_offset_for_rect(rect, self.scroll_offset_y.get(), vh)
     }
 
+    /// Prefer mid-viewport placement for diagnostic jumps.
+    pub fn scroll_offset_for_flash(&self, range: Range<usize>) -> Option<f32> {
+        let width = self.layout_width(self.last_width.get());
+        let vh = self.viewport_height.get();
+        if vh <= 1.0 || range.end <= range.start {
+            return None;
+        }
+        let rects = self.overlay_rects(width, &[range]);
+        let first = rects.first()?;
+        let top = first.y;
+        let bottom = rects
+            .iter()
+            .map(|rect| rect.y + rect.height)
+            .fold(top, f32::max);
+        let span = (bottom - top).max(first.height);
+        let target = (top + span * 0.5 - vh * 0.5).max(0.0);
+        let current = self.scroll_offset_y.get();
+        if (target - current).abs() < 1.0 {
+            None
+        } else {
+            Some(target)
+        }
+    }
+
     fn page_lines(&self) -> i32 {
         (self.viewport_height.get() / (self.font_size * 1.4))
             .floor()
@@ -309,7 +383,7 @@ impl EditorCanvas {
     }
 
     fn content_height(&self) -> f32 {
-        let width = self.last_width.get().max(1.0);
+        let width = self.layout_width(self.last_width.get());
         self.engine.borrow_mut().content_height(FrameInput {
             text: &self.text,
             epoch: self.text_epoch.get(),
@@ -319,14 +393,16 @@ impl EditorCanvas {
     }
 
     fn hit_test(&self, point: Point, width: f32) -> Caret {
+        let gutter = self.gutter_width_for(width);
+        let layout_w = (width - gutter).max(1.0);
         self.engine.borrow_mut().hit_test(
             FrameInput {
                 text: &self.text,
                 epoch: self.text_epoch.get(),
-                width: width.max(1.0),
+                width: layout_w,
                 font_size: self.font_size,
             },
-            point.x,
+            (point.x - gutter).max(0.0),
             point.y,
         )
     }
@@ -341,6 +417,7 @@ impl EditorCanvas {
                 (self.color.b * 255.0).round() as u8,
                 (self.color.a * 255.0).round() as u8,
             ];
+            let gutter = self.gutter_width_for(bounds.width);
             let overscan = 64.0;
             let window_y = (self.scroll_offset_y.get() - overscan).max(0.0).floor();
             let window_height = (self.viewport_height.get() + overscan * 2.0).ceil();
@@ -348,7 +425,7 @@ impl EditorCanvas {
                 FrameInput {
                     text: &self.text,
                     epoch: self.text_epoch.get(),
-                    width: bounds.width.floor().max(1.0),
+                    width: self.layout_width(bounds.width),
                     font_size: self.font_size,
                 },
                 window_y,
@@ -361,7 +438,7 @@ impl EditorCanvas {
             let size = Size::new(pixmap.width as f32, pixmap.height as f32);
             let handle = Handle::from_rgba(pixmap.width, pixmap.height, pixmap.pixels);
             frame.draw_image(
-                Rectangle::new(Point::new(0.0, window_y), size),
+                Rectangle::new(Point::new(gutter, window_y), size),
                 Image::new(handle)
                     .filter_method(FilterMethod::Nearest)
                     .snap(true),
@@ -371,6 +448,7 @@ impl EditorCanvas {
 
     fn paint_selection(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
         let (y0, y1) = self.visible_y();
+        let gutter = self.gutter_width_for(bounds.width);
         let mut ranges = self.occurrence_ranges.clone();
         if self.selection.has_range() {
             let primary = self.selection.range();
@@ -393,7 +471,7 @@ impl EditorCanvas {
             );
             for rect in rects {
                 frame.fill_rectangle(
-                    Point::new(rect.x.floor(), rect.y.floor()),
+                    Point::new((rect.x + gutter).floor(), rect.y.floor()),
                     Size::new(rect.width.ceil().max(1.0), rect.height.ceil().max(1.0)),
                     Color::from_rgba(0.05, 0.55, 0.57, 0.24),
                 );
@@ -403,11 +481,12 @@ impl EditorCanvas {
     }
 
     fn paint_find_matches(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let gutter = self.gutter_width_for(bounds.width);
         let rects = self.overlay_rects(self.layout_width(bounds.width), &self.find_matches);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
             frame.fill_rectangle(
-                Point::new(rect.x, rect.y),
+                Point::new(rect.x + gutter, rect.y),
                 Size::new(rect.width, rect.height),
                 Color::from_rgba(0.95, 0.70, 0.18, 0.20),
             );
@@ -416,19 +495,27 @@ impl EditorCanvas {
     }
 
     fn paint_flash(&self, renderer: &Renderer, bounds: Rectangle, range: Range<usize>) -> Geometry {
+        let gutter = self.gutter_width_for(bounds.width);
         let rects = self.overlay_rects(self.layout_width(bounds.width), &[range]);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let wash = Color::from_rgba(
+            self.frozen_bg.r,
+            self.frozen_bg.g,
+            self.frozen_bg.b,
+            0.55,
+        );
         for rect in rects {
             frame.fill_rectangle(
-                Point::new(rect.x, rect.y),
+                Point::new(rect.x + gutter, rect.y),
                 Size::new(rect.width.max(8.0), rect.height),
-                Color::from_rgba(0.06, 0.36, 0.38, 0.18),
+                wash,
             );
         }
         frame.into_geometry()
     }
 
     fn paint_caret(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let gutter = self.gutter_width_for(bounds.width);
         let rect = self.engine.borrow_mut().caret_rect(
             FrameInput {
                 text: &self.text,
@@ -440,7 +527,7 @@ impl EditorCanvas {
         );
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = Path::rectangle(
-            Point::new(rect.x.round(), rect.y.round()),
+            Point::new((rect.x + gutter).round(), rect.y.round()),
             Size::new(rect.width.ceil().max(1.0), rect.height.ceil().max(1.0)),
         );
         frame.fill(&path, self.color);
@@ -448,60 +535,147 @@ impl EditorCanvas {
     }
 
     fn paint_diagnostics(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        let ranges: Vec<Range<usize>> = self
-            .diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.range.clone())
-            .collect();
-        let rects = self.overlay_rects(self.layout_width(bounds.width), &ranges);
+        let gutter = self.gutter_width_for(bounds.width);
+        let width = self.layout_width(bounds.width);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for rect in rects {
-            let y = rect.y + rect.height - 1.0;
-            let mut x = rect.x;
-            while x < rect.x + rect.width {
-                let path = Path::new(|builder| {
-                    builder.move_to(Point::new(x, y));
-                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
-                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
-                });
-                frame.stroke(
-                    &path,
-                    Stroke::default()
-                        .with_width(1.0)
-                        .with_color(Color::from_rgb(0.82, 0.22, 0.20)),
+        // Warnings first; errors on top so overlapping glyphs show danger.
+        let mut ordered: Vec<&Diagnostic> = self.diagnostics.iter().collect();
+        ordered.sort_by_key(|diagnostic| match diagnostic.severity {
+            DiagnosticSeverity::Warning => 0u8,
+            DiagnosticSeverity::Error => 1u8,
+        });
+        for diagnostic in ordered {
+            let color = diagnostic_underline_color(diagnostic.severity, self.danger, self.warning);
+            let width_stroke = match diagnostic.severity {
+                DiagnosticSeverity::Error => 1.8,
+                DiagnosticSeverity::Warning => 1.6,
+            };
+            let rects = self.overlay_rects(width, std::slice::from_ref(&diagnostic.range));
+            for rect in rects {
+                paint_squiggle(
+                    &mut frame,
+                    rect.x + gutter,
+                    rect.y + rect.height - 1.0,
+                    rect.width,
+                    color,
+                    width_stroke,
                 );
-                x += 4.0;
             }
         }
         frame.into_geometry()
     }
 
     fn paint_spelling(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let gutter = self.gutter_width_for(bounds.width);
         let rects = self.overlay_rects(self.layout_width(bounds.width), &self.spelling_issues);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         for rect in rects {
-            let y = rect.y + rect.height - 1.0;
-            let mut x = rect.x;
-            while x < rect.x + rect.width {
-                let path = Path::new(|builder| {
-                    builder.move_to(Point::new(x, y));
-                    builder.line_to(Point::new((x + 2.0).min(rect.x + rect.width), y - 1.5));
-                    builder.line_to(Point::new((x + 4.0).min(rect.x + rect.width), y));
-                });
-                frame.stroke(
-                    &path,
-                    Stroke::default()
-                        .with_width(1.0)
-                        .with_color(Color::from_rgb(0.88, 0.55, 0.12)),
+            paint_squiggle(
+                &mut frame,
+                rect.x + gutter,
+                rect.y + rect.height - 1.0,
+                rect.width,
+                Color::from_rgb(0.88, 0.55, 0.12),
+                1.0,
+            );
+        }
+        frame.into_geometry()
+    }
+
+    fn paint_gutter(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let gutter = self.gutter_width_for(bounds.width);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        if gutter <= 0.5 {
+            return frame.into_geometry();
+        }
+        let (y0, y1) = self.visible_y();
+        let width = self.layout_width(bounds.width);
+        frame.fill_rectangle(
+            Point::new(0.0, y0),
+            Size::new(gutter, (y1 - y0).max(bounds.height)),
+            self.paper_gutter,
+        );
+        let hairline = Path::line(Point::new(gutter - 0.5, y0), Point::new(gutter - 0.5, y1));
+        frame.stroke(
+            &hairline,
+            Stroke::default()
+                .with_width(1.0)
+                .with_color(self.hairline),
+        );
+
+        let lines = self.engine.borrow_mut().source_lines_in_y(
+            FrameInput {
+                text: &self.text,
+                epoch: self.text_epoch.get(),
+                width,
+                font_size: self.font_size,
+            },
+            y0,
+            y1,
+        );
+        let current = self
+            .engine
+            .borrow_mut()
+            .source_line_for_offset(
+                FrameInput {
+                    text: &self.text,
+                    epoch: self.text_epoch.get(),
+                    width,
+                    font_size: self.font_size,
+                },
+                self.selection.head_caret().offset,
+            )
+            .map(|span| span.index);
+        let number_x = gutter - 8.0;
+        for span in lines {
+            let is_current = current == Some(span.index);
+            if is_current {
+                let wash = Color::from_rgba(self.accent.r, self.accent.g, self.accent.b, 0.06);
+                frame.fill_rectangle(
+                    Point::new(gutter, span.top),
+                    Size::new(width.max(1.0), span.height.max(1.0)),
+                    wash,
                 );
-                x += 4.0;
             }
+            let label = format!("{}", span.index + 1);
+            frame.fill_text(canvas::Text {
+                content: label,
+                position: Point::new(number_x, span.top + span.height * 0.5),
+                color: if is_current {
+                    self.text_mute
+                } else {
+                    self.text_faint
+                },
+                size: 12.0.into(),
+                align_x: iced::advanced::text::Alignment::Right,
+                align_y: iced::alignment::Vertical::Center,
+                font: iced::Font {
+                    family: iced::font::Family::Name("Segoe UI"),
+                    ..iced::Font::DEFAULT
+                },
+                ..canvas::Text::default()
+            });
         }
         frame.into_geometry()
     }
 
     fn layout_width(&self, width: f32) -> f32 {
-        width.floor().max(1.0)
+        (width.floor() - self.gutter_width_for(width))
+            .max(1.0)
+    }
+
+    fn gutter_width_for(&self, _width: f32) -> f32 {
+        if !self.show_line_numbers {
+            return 0.0;
+        }
+        // Count lines from the buffer. Do not touch the layout RefCell here:
+        // callers often already hold `engine.borrow_mut()` while computing width.
+        let count = if self.text.is_empty() {
+            1
+        } else {
+            self.text.bytes().filter(|byte| *byte == b'\n').count() + 1
+        };
+        gutter_width_for_lines(count)
     }
 
     fn visible_y(&self) -> (f32, f32) {
@@ -561,6 +735,57 @@ pub fn scroll_offset_for_rect(rect: TextRect, offset_y: f32, viewport_h: f32) ->
     }
 }
 
+pub fn diagnostic_underline_color(
+    severity: DiagnosticSeverity,
+    danger: Color,
+    warning: Color,
+) -> Color {
+    match severity {
+        DiagnosticSeverity::Error => danger,
+        DiagnosticSeverity::Warning => warning,
+    }
+}
+
+pub fn gutter_width_for_lines(line_count: usize) -> f32 {
+    let digits = ((line_count.max(1) as f32).log10().floor() as u32) + 1;
+    let width = 28.0 + digits as f32 * 8.0;
+    width.clamp(40.0, 56.0)
+}
+
+fn gutter_paper(palette: Palette) -> Color {
+    Color::from_rgb(
+        palette.paper_editor.r * 0.92 + palette.desk.r * 0.08,
+        palette.paper_editor.g * 0.92 + palette.desk.g * 0.08,
+        palette.paper_editor.b * 0.92 + palette.desk.b * 0.08,
+    )
+}
+
+fn paint_squiggle(
+    frame: &mut canvas::Frame,
+    x0: f32,
+    y: f32,
+    width: f32,
+    color: Color,
+    stroke_width: f32,
+) {
+    let mut x = x0;
+    let end = x0 + width;
+    while x < end {
+        let path = Path::new(|builder| {
+            builder.move_to(Point::new(x, y));
+            builder.line_to(Point::new((x + 2.0).min(end), y - 1.5));
+            builder.line_to(Point::new((x + 4.0).min(end), y));
+        });
+        frame.stroke(
+            &path,
+            Stroke::default()
+                .with_width(stroke_width)
+                .with_color(color),
+        );
+        x += 4.0;
+    }
+}
+
 impl canvas::Program<AppMessage> for &EditorCanvas {
     type State = State;
 
@@ -600,7 +825,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                 state.last_click_at = Some(now);
                 state.last_click_position = Some(point);
 
-                let caret = self.hit_test(point, self.layout_width(bounds.width));
+                let caret = self.hit_test(point, bounds.width);
                 match state.click_count {
                     2 => {
                         let range = word_range_at(&self.text, caret.offset);
@@ -632,7 +857,7 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
                     return None;
                 };
                 publish(Message::MoveTo {
-                    caret: self.hit_test(point, self.layout_width(bounds.width)),
+                    caret: self.hit_test(point, bounds.width),
                     extend: true,
                 })
             }
@@ -817,9 +1042,12 @@ impl canvas::Program<AppMessage> for &EditorCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         self.last_width.set(bounds.width.floor().max(1.0));
-        let mut layers = Vec::with_capacity(3);
+        let mut layers = Vec::with_capacity(4);
         // Shape the pixmap before overlays so selection uses the same line boxes.
         layers.push(self.paint_document(renderer, bounds));
+        if self.show_line_numbers {
+            layers.push(self.paint_gutter(renderer, bounds));
+        }
         if !self.find_matches.is_empty() {
             layers.push(self.paint_find_matches(renderer, bounds));
         }
@@ -946,5 +1174,45 @@ mod tests {
         let matches = vec![1..2, 3..4];
         editor.set_document("hello", Selection::caret(0), &[], &spelling, &matches);
         editor.set_document("hello", Selection::caret(0), &[], &[], &[]);
+    }
+
+    #[test]
+    fn diagnostic_underline_uses_severity_tokens() {
+        let danger = Color::from_rgb(0.7, 0.1, 0.1);
+        let warning = Color::from_rgb(0.7, 0.4, 0.05);
+        assert_eq!(
+            diagnostic_underline_color(DiagnosticSeverity::Error, danger, warning),
+            danger
+        );
+        assert_eq!(
+            diagnostic_underline_color(DiagnosticSeverity::Warning, danger, warning),
+            warning
+        );
+    }
+
+    #[test]
+    fn gutter_width_grows_with_line_digits() {
+        assert!((gutter_width_for_lines(9) - 40.0).abs() < f32::EPSILON);
+        assert!(gutter_width_for_lines(100) > gutter_width_for_lines(9));
+        assert!(gutter_width_for_lines(10_000) <= 56.0);
+    }
+
+    #[test]
+    fn soft_wrap_shares_one_logical_line_number() {
+        let mut engine = LayoutEngine::new();
+        let text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+        let spans = engine.source_lines_in_y(
+            FrameInput {
+                text,
+                epoch: 1,
+                width: 80.0,
+                font_size: 15.0,
+            },
+            0.0,
+            400.0,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].index, 0);
+        assert!(spans[0].height > 20.0, "wrapped line should be taller");
     }
 }

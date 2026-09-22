@@ -53,6 +53,15 @@ pub struct TextRect {
     pub height: f32,
 }
 
+/// One logical source line (soft-wrap rows share this span's top/height).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceLineSpan {
+    /// 0-based source line index.
+    pub index: usize,
+    pub top: f32,
+    pub height: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisualDirection {
     Left,
@@ -275,6 +284,31 @@ impl LayoutEngine {
     ) -> std::ops::Range<usize> {
         self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
         self.char_span_view(y0, y1)
+    }
+
+    /// Logical source lines intersecting `[y0, y1)` for gutter numbering.
+    pub fn source_lines_in_y(
+        &mut self,
+        frame: FrameInput<'_>,
+        y0: f32,
+        y1: f32,
+    ) -> Vec<SourceLineSpan> {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.source_lines_view(y0, y1)
+    }
+
+    pub fn source_line_count(&mut self, frame: FrameInput<'_>) -> usize {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.source_line_count_view()
+    }
+
+    pub fn source_line_for_offset(
+        &mut self,
+        frame: FrameInput<'_>,
+        offset: usize,
+    ) -> Option<SourceLineSpan> {
+        self.sync_view(frame.text, frame.epoch, frame.width, frame.font_size);
+        self.source_line_for_offset_view(offset)
     }
 
     pub fn retained_pixel_capacity(&self) -> usize {

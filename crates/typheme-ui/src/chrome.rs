@@ -40,6 +40,7 @@ pub enum Message {
     NextPage,
     ExportPdf,
     SelectTab(usize),
+    CloseTab(usize),
     FindChanged(String),
     ReplaceChanged(String),
     FindNext,
@@ -74,6 +75,7 @@ pub enum Message {
     PreferencesFontSize(String),
     PreferencesToggleSpellcheck,
     PreferencesToggleWordWrap,
+    PreferencesToggleLineNumbers,
     PreferencesTheme(usize),
     PreferencesTypstPath(String),
     PreferencesToggleAutosave,
@@ -101,6 +103,7 @@ pub enum Action {
     OpenRecent(usize),
     Save,
     SaveAs,
+    Close,
     ExportPdf,
     Exit,
     Undo,
@@ -116,6 +119,7 @@ pub enum Action {
     ToggleOutline,
     ToggleLabels,
     ToggleDiagnostics,
+    ToggleLineNumbers,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -188,6 +192,7 @@ pub struct Chrome {
     pub preferences_font_size: String,
     pub preferences_spellcheck: bool,
     pub preferences_word_wrap: bool,
+    pub preferences_show_line_numbers: bool,
     pub preferences_theme: usize,
     pub preferences_typst_path: String,
     pub preferences_autosave: bool,
@@ -399,36 +404,46 @@ fn tab_strip(chrome: &Chrome) -> Element<'static, AppMessage> {
         .fold(row![], |tabs, (index, label)| {
             let active = index == chrome.active_tab;
             tabs.push(
-                button(
-                    column![
-                        text(label.clone()).size(FONT_SIZE_UI).color(if active {
-                            p.text_primary
+                row![
+                    button(
+                        column![
+                            text(label.clone()).size(FONT_SIZE_UI).color(if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            }),
+                            container(space::horizontal())
+                                .width(72)
+                                .height(2)
+                                .style(move |_| {
+                                    fill(if active { p.accent } else { p.desk_elevated })
+                                }),
+                        ]
+                        .spacing(4)
+                        .align_x(Alignment::Start),
+                    )
+                    .on_press(AppMessage::Chrome(Message::SelectTab(index)))
+                    .padding([4, 8])
+                    .style(move |_, status| {
+                        let background = if matches!(status, button::Status::Hovered) {
+                            p.paper_editor
                         } else {
-                            p.text_secondary
-                        }),
-                        container(space::horizontal())
-                            .width(72)
-                            .height(2)
-                            .style(move |_| fill(if active { p.accent } else { p.desk_elevated })),
-                    ]
-                    .spacing(4)
-                    .align_x(Alignment::Start),
-                )
-                .on_press(AppMessage::Chrome(Message::SelectTab(index)))
-                .padding([4, 10])
-                .style(move |_, status| {
-                    let background = if matches!(status, button::Status::Hovered) {
-                        p.paper_editor
-                    } else {
-                        p.desk_elevated
-                    };
-                    button::Style {
-                        background: Some(Background::Color(background)),
-                        text_color: p.text_primary,
-                        border: Border::default(),
-                        ..button::Style::default()
-                    }
-                }),
+                            p.desk_elevated
+                        };
+                        button::Style {
+                            background: Some(Background::Color(background)),
+                            text_color: p.text_primary,
+                            border: Border::default(),
+                            ..button::Style::default()
+                        }
+                    }),
+                    button(text("×").size(FONT_SIZE_UI).color(p.text_mute))
+                        .on_press(AppMessage::Chrome(Message::CloseTab(index)))
+                        .padding([4, 6])
+                        .style(move |_, status| ghost_style(p, status)),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(0),
             )
         });
     container(
@@ -561,31 +576,37 @@ fn preview_header(chrome: &Chrome) -> Element<'static, AppMessage> {
     } else {
         ghost_button("›", Message::NextPage, p)
     };
+    // Same action path as View › Zoom so panel chrome cannot drift from menu.
+    let zoom_out = header_action_button("−", Action::ZoomOut, p);
+    let zoom_fit = header_action_button(
+        if chrome.zoom_percent == 100 {
+            "Fit".to_owned()
+        } else {
+            format!("{}%", chrome.zoom_percent)
+        },
+        Action::ZoomFit,
+        p,
+    );
+    let zoom_in = header_action_button("+", Action::ZoomIn, p);
 
     container(
         row![
             pill,
             space::horizontal(),
-            ghost_button("−", Message::ZoomOut, p),
-            ghost_button_owned(
-                if chrome.zoom_percent == 100 {
-                    "Fit".to_owned()
-                } else {
-                    format!("{}%", chrome.zoom_percent)
-                },
-                Message::ZoomReset,
-                p,
-            ),
-            ghost_button("+", Message::ZoomIn, p),
+            zoom_out,
+            zoom_fit,
+            zoom_in,
             prev,
             text(page_label).size(FONT_SIZE_UI).color(p.text_mute),
             next,
         ]
         .align_y(Alignment::Center)
+        .spacing(4)
         .padding([0, 8]),
     )
     .width(Fill)
     .height(SIZE_PREVIEW_HEADER)
+    .style(move |_| fill(p.desk_elevated))
     .into()
 }
 
@@ -639,7 +660,7 @@ fn diagnostic_chip(chrome: &Chrome) -> Element<'static, AppMessage> {
     let color = if chrome.error_count > 0 {
         p.danger
     } else if chrome.warning_count > 0 {
-        p.frozen
+        p.warning
     } else {
         p.text_mute
     };
@@ -736,6 +757,7 @@ fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
                 entry("Open Recent", "", Message::Menu(MenuId::Recent)),
                 entry("Save", "Ctrl+S", Message::MenuAction(Action::Save)),
                 entry("Save As", "Ctrl+Alt+S", Message::MenuAction(Action::SaveAs)),
+                entry("Close", "Ctrl+W", Message::MenuAction(Action::Close)),
                 entry("Export PDF", "", Message::MenuAction(Action::ExportPdf)),
                 entry("Exit", "", Message::MenuAction(Action::Exit)),
             ],
@@ -805,6 +827,15 @@ fn menu_items(chrome: &Chrome, menu: MenuId) -> (f32, Vec<MenuEntry>) {
                     "Diagnostics",
                     "Ctrl+Shift+M",
                     Message::MenuAction(Action::ToggleDiagnostics),
+                ),
+                entry(
+                    if chrome.preferences_show_line_numbers {
+                        "✓ Line numbers"
+                    } else {
+                        "Line numbers"
+                    },
+                    "",
+                    Message::MenuAction(Action::ToggleLineNumbers),
                 ),
                 entry("Zoom", "", Message::Menu(MenuId::Zoom)),
                 entry(
@@ -922,10 +953,12 @@ pub fn first_command(query: &str) -> Option<Action> {
 fn command_catalog() -> Vec<(&'static str, Action)> {
     vec![
         ("Toggle Diagnostics", Action::ToggleDiagnostics),
+        ("Toggle Line numbers", Action::ToggleLineNumbers),
         ("New", Action::New),
         ("Open", Action::Open),
         ("Save", Action::Save),
         ("Save As", Action::SaveAs),
+        ("Close", Action::Close),
         ("Export PDF", Action::ExportPdf),
         ("Undo", Action::Undo),
         ("Redo", Action::Redo),
@@ -1005,7 +1038,7 @@ fn diagnostics_drawer(chrome: &Chrome) -> Element<'static, AppMessage> {
     for (index, row) in visible {
         let selected = *index == chrome.diagnostic_selected;
         let severity = if row.error { "error" } else { "warning" };
-        let color = if row.error { p.danger } else { p.frozen };
+        let color = if row.error { p.danger } else { p.warning };
         rows = rows.push(
             button(
                 row![
@@ -1146,6 +1179,15 @@ pub fn preferences_window(chrome: &Chrome) -> Element<'static, AppMessage> {
                     p,
                 ),
                 ghost_button_owned(
+                    if chrome.preferences_show_line_numbers {
+                        "Show line numbers: On".into()
+                    } else {
+                        "Show line numbers: Off".into()
+                    },
+                    Message::PreferencesToggleLineNumbers,
+                    p,
+                ),
+                ghost_button_owned(
                     if chrome.preferences_spellcheck {
                         "Spellcheck: On".into()
                     } else {
@@ -1249,6 +1291,12 @@ pub fn preferences_window(chrome: &Chrome) -> Element<'static, AppMessage> {
                 Message::PreferencesToggleAutosave,
                 p,
             ),
+            text("Saves changes to files that already exist on disk.")
+                .size(FONT_SIZE_UI)
+                .color(p.text_mute),
+            text("Untitled buffers are never autosaved.")
+                .size(FONT_SIZE_UI)
+                .color(p.text_mute),
             text("Recent files feed the OS jump list (12 by default).")
                 .size(FONT_SIZE_UI)
                 .color(p.text_mute),
@@ -1302,12 +1350,7 @@ fn ghost_button<'a>(label: &'a str, message: Message, p: Palette) -> Element<'a,
     button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
         .on_press(AppMessage::Chrome(message))
         .padding([4, 10])
-        .style(move |_, _| button::Style {
-            background: None,
-            text_color: p.text_secondary,
-            border: Border::default(),
-            ..button::Style::default()
-        })
+        .style(move |_, status| ghost_style(p, status))
         .into()
 }
 
@@ -1315,7 +1358,7 @@ fn ghost_button_disabled<'a>(label: &'a str, p: Palette) -> Element<'a, AppMessa
     button(text(label).size(FONT_SIZE_UI).color(p.text_mute))
         .padding([4, 10])
         .style(move |_, _| button::Style {
-            background: None,
+            background: Some(Background::Color(Color::TRANSPARENT)),
             text_color: p.text_mute,
             border: Border::default(),
             ..button::Style::default()
@@ -1327,13 +1370,35 @@ fn ghost_button_owned(label: String, message: Message, p: Palette) -> Element<'s
     button(text(label).size(FONT_SIZE_UI).color(p.text_secondary))
         .on_press(AppMessage::Chrome(message))
         .padding([4, 10])
-        .style(move |_, _| button::Style {
-            background: None,
-            text_color: p.text_secondary,
-            border: Border::default(),
-            ..button::Style::default()
-        })
+        .style(move |_, status| ghost_style(p, status))
         .into()
+}
+
+fn header_action_button(
+    label: impl Into<String>,
+    action: Action,
+    p: Palette,
+) -> Element<'static, AppMessage> {
+    button(text(label.into()).size(FONT_SIZE_UI).color(p.text_secondary))
+        .on_press(AppMessage::Chrome(Message::MenuAction(action)))
+        .padding([4, 10])
+        .style(move |_, status| ghost_style(p, status))
+        .into()
+}
+
+fn ghost_style(p: Palette, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        // Transparent (not None) so Windows hit-testing always has a fill target.
+        background: Some(Background::Color(if hovered {
+            p.paper_editor
+        } else {
+            Color::TRANSPARENT
+        })),
+        text_color: p.text_secondary,
+        border: Border::default(),
+        ..button::Style::default()
+    }
 }
 
 fn pill<'a>(
@@ -1345,15 +1410,22 @@ fn pill<'a>(
     button(text(label).size(FONT_SIZE_UI).color(fg))
         .on_press(AppMessage::Chrome(message))
         .padding([3, 10])
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(background)),
-            text_color: fg,
-            border: Border {
-                radius: RADIUS_CONTROL.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            ..button::Style::default()
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    Color::from_rgba(background.r, background.g, background.b, 0.85)
+                } else {
+                    background
+                })),
+                text_color: fg,
+                border: Border {
+                    radius: RADIUS_CONTROL.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..button::Style::default()
+            }
         })
         .into()
 }
