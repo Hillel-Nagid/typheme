@@ -12,7 +12,7 @@ use typheme_ui::tokens::Mode;
 use typheme_ui::{Command, Palette, first_command, matching_commands};
 
 use crate::app::{App, Drawer, MenuId};
-use crate::chrome::{bar_ghost, bar_marked, bar_warm, ghost, marked, quiet, shell_kit};
+use crate::chrome::{ghost, marked, quiet, shell_kit};
 use crate::prefs::ThemePreference;
 
 pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
@@ -38,9 +38,6 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
         shell = shell.child(about_bar(&kit));
     }
     shell = shell.child(workspace(app, &kit, p).grow(1.0).min_h(0.0).w_full());
-    if !app.focus_mode {
-        shell = shell.child(status_line(app, &kit));
-    }
     if app.menu.is_some() {
         shell = shell.child(menu_layer(app, &kit));
     }
@@ -68,9 +65,10 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
                 }),
         );
     }
+    let editor_share = if app.preview_visible { app.split } else { 1.0 };
     body = body.child(
         editor_pane(app, kit, p)
-            .grow(app.split)
+            .grow(editor_share)
             .min_w(0.0)
             .min_h(0.0)
             .h_full(),
@@ -93,12 +91,13 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
                 .h_full(),
         );
     }
+    let pad = if app.focus_mode { 0.0 } else { 16.0 };
     let mut column = col()
         .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
-        .gap(10.0)
+        .padding(pad)
+        .gap(if app.focus_mode { 0.0 } else { 10.0 })
         .child(body.grow(1.0).min_h(0.0));
     if app.diagnostics_open && !app.focus_mode {
         column = column.child(diagnostics(app, kit));
@@ -210,6 +209,22 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                     }
                 }),
         );
+        if let Some(region) = app
+            .doc()
+            .preview
+            .highlight
+            .filter(|region| region.page == index)
+            && let Some((pixel_w, pixel_h)) = app.preview.borrow().page_pixel_size(index)
+        {
+            let sx = width / pixel_w.max(1.0);
+            let sy = height / pixel_h.max(1.0);
+            pages = pages.child(
+                el().absolute(x + region.x * sx, y + region.y * sy)
+                    .w((region.width * sx).max(4.0))
+                    .h((region.height * sy).max(3.0))
+                    .fill(p.accent.alpha(0.28)),
+            );
+        }
     }
     let mut scroller = col()
         .key("preview-scroll")
@@ -250,9 +265,20 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
         )
 }
 
+fn tool_cluster(kit: &Kit) -> rune::El {
+    row()
+        .h(32.0)
+        .center_y()
+        .gap(2.0)
+        .px(4.0)
+        .fill(kit.c.layer_02)
+        .radius(kit.radius.md)
+        .border(1.0, kit.c.border_muted)
+}
+
 fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
     let follow = app.doc().preview.mode;
-    let label = match follow {
+    let live_label = match follow {
         FollowMode::Live => "Live",
         FollowMode::Frozen => "Frozen",
     };
@@ -261,63 +287,83 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
         app.doc().preview.page,
         app.doc().preview.page_count
     );
-    let frozen_nav = follow.is_frozen();
     let zoom = app.preview.borrow().zoom_percent();
     let zoom_label = if zoom == 100 {
         "Fit".to_owned()
     } else {
         format!("{zoom}%")
     };
-    let follow_button = if frozen_nav {
-        bar_warm(label)
-    } else {
-        bar_marked(label)
-    };
-    row()
-        .h(44.0)
-        .center_y()
-        .gap(8.0)
-        .px(8.0)
+    let (issues, issue_color) = issue_chip(app, kit);
+    let zoom_group = tool_cluster(kit)
         .child(
-            follow_button
-                .on_press(|app: &mut App| app.toggle_frozen())
-                .build(kit),
-        )
-        .child(el().grow(1.0))
-        .child(
-            bar_ghost("−")
+            quiet("−")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomOut, tx))
                 .build(kit),
         )
         .child(
-            bar_ghost(zoom_label)
+            quiet(zoom_label)
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomFit, tx))
                 .build(kit),
         )
         .child(
-            bar_ghost("+")
+            quiet("+")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomIn, tx))
                 .build(kit),
-        )
+        );
+    let page_group = tool_cluster(kit)
         .child(
-            bar_ghost("‹")
-                .on_press_tx(|app: &mut App, tx| {
-                    if !app.doc().preview.mode.is_frozen() {
-                        app.prev_page(tx);
-                    }
-                })
+            quiet("‹")
+                .on_press_tx(|app: &mut App, tx| app.prev_page(tx))
                 .build(kit),
         )
-        .child(text(page).font(kit.ty.ui).color(kit.c.text_base))
+        .child(text(page).font(kit.ty.ui).color(kit.c.text_base).px(6.0))
         .child(
-            bar_ghost("›")
-                .on_press_tx(|app: &mut App, tx| {
-                    if !app.doc().preview.mode.is_frozen() {
-                        app.next_page(tx);
-                    }
-                })
+            quiet("›")
+                .on_press_tx(|app: &mut App, tx| app.next_page(tx))
+                .build(kit),
+        );
+    row()
+        .h(40.0)
+        .center_y()
+        .gap(8.0)
+        .px(4.0)
+        .child(
+            marked(live_label)
+                .on_press(|app: &mut App| app.toggle_frozen())
                 .build(kit),
         )
+        .child(zoom_group)
+        .child(page_group)
+        .child(el().grow(1.0))
+        .child(
+            text(issues)
+                .font(kit.ty.small)
+                .color(issue_color)
+                .px(8.0)
+                .on_press(|app: &mut App| app.diagnostics_open = !app.diagnostics_open),
+        )
+}
+
+fn issue_chip(app: &App, kit: &Kit) -> (String, rune::Color) {
+    if let Some(error) = &app.compile_error {
+        let line = error.lines().next().unwrap_or(error).trim();
+        let end = line
+            .char_indices()
+            .nth(72)
+            .map(|(index, _)| index)
+            .unwrap_or(line.len());
+        return (format!("Preview · {}", &line[..end]), kit.c.danger.fg);
+    }
+    let rows = diagnostic_rows(app);
+    let errors = rows.iter().filter(|row| row.0).count();
+    let warnings = rows.len() - errors;
+    if errors > 0 {
+        (format!("{errors} errors"), kit.c.danger.fg)
+    } else if warnings > 0 {
+        (format!("{warnings} warnings"), kit.c.warning.fg)
+    } else {
+        ("No issues".to_owned(), kit.c.text_faint)
+    }
 }
 
 /// What the empty preview shows. A failed compile must not stay on "Compiling".
@@ -343,13 +389,12 @@ fn menu_bar(app: &App, kit: &Kit) -> rune::El {
         .center_y()
         .px(8.0)
         .gap(2.0)
-        .fill(kit.c.layer_01);
+        .fill(kit.c.layer_01)
+        .child(el().w(18.0).h(18.0).pixels(&app.window_mark));
     for (id, label) in [
         (MenuId::File, "File"),
         (MenuId::Edit, "Edit"),
         (MenuId::View, "View"),
-        (MenuId::Document, "Document"),
-        (MenuId::Help, "Help"),
     ] {
         let open = app.menu == Some(id);
         let shown = menu_is_open(app, id);
@@ -363,7 +408,14 @@ fn menu_bar(app: &App, kit: &Kit) -> rune::El {
                 .build(kit),
         );
     }
-    bar
+    bar.child(
+        ghost("Typst docs")
+            .on_press_tx(|app: &mut App, tx| {
+                app.menu = None;
+                app.run_command(Command::TypstDocs, tx);
+            })
+            .build(kit),
+    )
 }
 
 fn menu_is_open(app: &App, id: MenuId) -> bool {
@@ -589,44 +641,6 @@ fn about_bar(kit: &Kit) -> rune::El {
         )
 }
 
-fn status_line(app: &App, kit: &Kit) -> rune::El {
-    let rows = diagnostic_rows(app);
-    let errors = rows.iter().filter(|row| row.0).count();
-    let warnings = rows.len() - errors;
-    let issues = if errors == 0 && warnings == 0 {
-        "0 issues".to_owned()
-    } else {
-        format!("{errors} errors · {warnings} warnings")
-    };
-    let issue_color = if errors > 0 {
-        kit.c.danger.fg
-    } else if warnings > 0 {
-        kit.c.warning.fg
-    } else {
-        kit.c.text_accent
-    };
-    row()
-        .h(28.0)
-        .center_y()
-        .px(12.0)
-        .gap(12.0)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
-        .child(
-            text(app.status_line())
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        )
-        .child(el().grow(1.0))
-        .child(
-            text(issues)
-                .font(kit.ty.small)
-                .color(issue_color)
-                .on_press(|app: &mut App| app.diagnostics_open = !app.diagnostics_open),
-        )
-        .child(text("LF").font(kit.ty.small).color(kit.c.text_faint))
-}
-
 fn structure_drawer(app: &App, drawer: Drawer, kit: &Kit) -> rune::El {
     let title = match drawer {
         Drawer::Outline => "Outline",
@@ -848,8 +862,6 @@ fn menu_layer(app: &App, kit: &Kit) -> rune::El {
         MenuId::File | MenuId::Recent => 8.0,
         MenuId::Edit => 52.0,
         MenuId::View | MenuId::Zoom => 96.0,
-        MenuId::Document => 150.0,
-        MenuId::Help => 230.0,
     };
     el().absolute(0.0, 0.0)
         .w_full()
@@ -885,6 +897,9 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
             run("Save As", "Ctrl+Alt+S", Command::SaveAs),
             run("Close", "Ctrl+W", Command::Close),
             run("Export PDF", "", Command::ExportPdf),
+            run("Typst docs", "", Command::TypstDocs),
+            ("Choose Typst…".into(), "", MenuCommand::Toolchain),
+            run("About Typheme", "", Command::About),
             ("Exit".into(), "", MenuCommand::Exit),
         ],
         MenuId::Recent => {
@@ -912,8 +927,8 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
         MenuId::View => vec![
             run("Preview", "Ctrl+P", Command::TogglePreview),
             run("Outline", "", Command::ToggleOutline),
-            run("Labels", "Ctrl+Shift+L", Command::ToggleLabels),
-            run("Diagnostics", "Ctrl+Shift+M", Command::ToggleDiagnostics),
+            run("Labels", "Ctrl+L", Command::ToggleLabels),
+            run("Diagnostics", "Ctrl+`", Command::ToggleDiagnostics),
             (
                 if app.preferences.show_line_numbers {
                     "✓ Line numbers".into()
@@ -933,13 +948,6 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
             run("Zoom in", "Ctrl+=", Command::ZoomIn),
             run("Zoom out", "Ctrl+-", Command::ZoomOut),
             run("Actual size", "", Command::ZoomActual),
-        ],
-        MenuId::Document => vec![run("Insert symbol…", "Ctrl+Shift+P", Command::InsertSymbol)],
-        MenuId::Help => vec![
-            run("Typst docs", "", Command::TypstDocs),
-            ("Choose Typst…".into(), "", MenuCommand::Toolchain),
-            ("Theme".into(), "", MenuCommand::Theme),
-            run("About Typheme", "", Command::About),
         ],
     }
 }

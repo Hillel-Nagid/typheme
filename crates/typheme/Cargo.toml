@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 png.workspace = true
 ropey = "1.6"
+winit = { version = "0.30.13", default-features = false }
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune.workspace = true
 rune-kit.workspace = true

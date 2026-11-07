@@ -264,6 +264,7 @@ mod tests {
         assert!((prefs.editor_font_size - 15.0).abs() < f32::EPSILON);
         assert!(!prefs.spellcheck);
         assert!(prefs.show_line_numbers);
+        assert!(prefs.follow_caret);
         assert_eq!(prefs.theme, ThemePreference::System);
         assert_eq!(prefs.recent_count, 12);
     }

@@ -192,6 +192,10 @@ impl PreviewModel {
     }
 
     /// Page rectangles in content coordinates: `(x, y, w, h)` and the page index.
+    pub fn page_pixel_size(&self, index: usize) -> Option<(f32, f32)> {
+        self.pages.get(index).map(|page| page.size)
+    }
+
     pub fn page_frames(&self) -> Vec<(f32, f32, f32, f32)> {
         let (_, scale, origins) = self.layout_metrics();
         self.pages

@@ -6,6 +6,7 @@
 mod app;
 mod chrome;
 mod document;
+mod icon;
 mod lsp;
 mod prefs;
 mod prefs_window;
@@ -63,6 +64,7 @@ fn main() {
     // Drop Rune's own reading of the document path; boot still sees process args.
     let mut rune = RuneApp::new(spec)
         .on_ime(App::on_ime)
+        .on_window(icon::install)
         .args(std::iter::empty());
     let preferences = RuneApp::new(AppSpec {
         on_key: Some(PrefsWindow::on_key),

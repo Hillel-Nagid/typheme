@@ -117,9 +117,9 @@ impl PreviewState {
         self.pages.get(self.page.saturating_sub(1) as usize)
     }
 
-    /// Manual page navigation. No-op while Frozen (scroll/focus locked).
+    /// Manual page navigation. Frozen still moves between the pages already shown.
     pub fn set_page(&mut self, page: u32) -> bool {
-        if self.mode.is_frozen() || self.page_count == 0 {
+        if self.page_count == 0 {
             return false;
         }
         let page = page.clamp(1, self.page_count);
@@ -283,14 +283,13 @@ mod tests {
     }
 
     #[test]
-    fn frozen_blocks_manual_page_navigation() {
+    fn frozen_still_turns_the_page() {
         let mut state = PreviewState::new();
         state.apply_compile(multi_page_event(1));
         state.toggle_frozen();
-        assert!(!state.next_page());
-        assert_eq!(state.page, 1);
-        state.toggle_frozen();
         assert!(state.next_page());
         assert_eq!(state.page, 2);
+        assert!(state.prev_page());
+        assert_eq!(state.page, 1);
     }
 }

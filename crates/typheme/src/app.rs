@@ -36,6 +36,7 @@ pub struct App {
     pub documents: Vec<Document>,
     pub active: usize,
     pub editor: Rc<EditorSurface>,
+    pub window_mark: Pixels,
     pub preview: Rc<std::cell::RefCell<PreviewModel>>,
     pub pages: Vec<PageImage>,
     pub preview_visible: bool,
@@ -110,8 +111,6 @@ pub enum MenuId {
     File,
     Edit,
     View,
-    Document,
-    Help,
     Recent,
     Zoom,
 }
@@ -188,6 +187,7 @@ struct SideJob {
     assets: Vec<typheme_typst::AssetFile>,
     regions: Vec<SourceRegion>,
     follow: bool,
+    compile: bool,
     page: u32,
     highlight: Option<SourceRegion>,
     spell: bool,
@@ -323,6 +323,7 @@ impl App {
             documents,
             active: 0,
             editor,
+            window_mark: crate::icon::mark(),
             preview: Rc::new(std::cell::RefCell::new(PreviewModel::new())),
             pages: Vec::new(),
             preview_visible: true,
@@ -565,6 +566,7 @@ impl App {
         &self.documents[self.active]
     }
 
+    #[allow(dead_code)]
     pub fn status_line(&self) -> String {
         if let Some(error) = &self.compile_error {
             return format!("Preview error · {error}");
@@ -841,7 +843,7 @@ impl App {
             }
             return true;
         }
-        if shift && !alt && ch == 'm' {
+        if !shift && !alt && ch == '`' {
             self.diagnostics_open = !self.diagnostics_open;
             return true;
         }
@@ -885,7 +887,7 @@ impl App {
             self.save_dialog(true, tx);
             return true;
         }
-        if shift && !alt && ch == 'l' {
+        if !shift && !alt && ch == 'l' {
             self.toggle_drawer(Drawer::Labels);
             return true;
         }
@@ -1216,6 +1218,7 @@ impl App {
             assets: doc.assets.clone(),
             regions: doc.preview.source_regions().to_vec(),
             follow: self.preferences.follow_caret && !doc.preview.mode.is_frozen(),
+            compile: !doc.preview.mode.is_frozen(),
             page: doc.preview.page,
             highlight: doc.preview.highlight,
             spell: self.preferences.spellcheck,
@@ -1694,6 +1697,9 @@ impl App {
     pub fn toggle_frozen(&mut self) {
         self.doc_mut().preview.toggle_frozen();
         self.push_preview_model();
+        if !self.doc().preview.mode.is_frozen() {
+            self.schedule_compile(Duration::ZERO);
+        }
     }
 
     pub fn prev_page(&mut self, tx: &mut Tx) {
@@ -2261,18 +2267,20 @@ fn spawn_side_worker(
                     }
                 });
             }
-            let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
-            launch_compile(CompileLaunch {
-                generation,
-                source: text,
-                assets: job.assets,
-                draft_id: job.draft_id,
-                version: job.version,
-                backend: Arc::clone(&backend),
-                latest: Arc::clone(&latest),
-                bus: bus.clone(),
-                delay: Duration::ZERO,
-            });
+            if job.compile {
+                let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
+                launch_compile(CompileLaunch {
+                    generation,
+                    source: text,
+                    assets: job.assets,
+                    draft_id: job.draft_id,
+                    version: job.version,
+                    backend: Arc::clone(&backend),
+                    latest: Arc::clone(&latest),
+                    bus: bus.clone(),
+                    delay: Duration::ZERO,
+                });
+            }
         }
     });
 }

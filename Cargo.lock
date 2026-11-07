@@ -5309,6 +5309,7 @@ dependencies = [
  "typheme-preview",
  "typheme-typst",
  "typheme-ui",
+ "winit",
 ]
 
 [[package]]

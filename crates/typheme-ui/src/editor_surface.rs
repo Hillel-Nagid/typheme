@@ -702,11 +702,11 @@ pub fn scroll_offset_for_rect(rect: TextRect, offset_y: f32, viewport_h: f32) ->
     }
 }
 
-/// How many screen pixels one cell of the 5×7 digit bitmap covers, in logical pixels.
-/// The bitmap is 7 rows tall, so a scale of 2 is 14px, next to a 15px editor font.
+/// How many logical pixels one cell of the 5×7 digit bitmap covers.
+/// The digit is at least as tall as the editor font. A 15px font is 21px (3× the bitmap).
 pub fn gutter_digit_scale(font_size: f32) -> i32 {
-    let px = (font_size.max(1.0) * 0.95).round().max(14.0);
-    (px / 7.0).round().max(2.0) as i32
+    let px = font_size.max(15.0);
+    ((px / 7.0).ceil() as i32).max(3)
 }
 
 pub fn gutter_width_for_lines(line_count: usize, font_size: f32) -> f32 {
@@ -965,8 +965,8 @@ mod tests {
     #[test]
     fn gutter_width_grows_with_line_digits() {
         assert!(
-            gutter_digit_scale(15.0) >= 2,
-            "line-number digits stay at least twice the 7px bitmap"
+            gutter_digit_scale(15.0) >= 3,
+            "line numbers are at least the editor font tall, not a 2× bitmap"
         );
         let one = gutter_width_for_lines(9, 15.0);
         let three = gutter_width_for_lines(100, 15.0);
