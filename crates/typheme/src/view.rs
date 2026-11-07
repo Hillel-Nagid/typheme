@@ -12,7 +12,7 @@ use typheme_ui::tokens::Mode;
 use typheme_ui::{Command, Palette, first_command, matching_commands};
 
 use crate::app::{App, Drawer, MenuId};
-use crate::chrome::{ghost, quiet, shell_kit};
+use crate::chrome::{ghost, marked, quiet, shell_kit, warm};
 use crate::prefs::ThemePreference;
 
 const SYMBOLS: &[(&str, &str)] = &[
@@ -267,9 +267,9 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
         format!("{zoom}%")
     };
     let follow_button = if frozen_nav {
-        quiet(label)
+        warm(label)
     } else {
-        ghost(label)
+        marked(label)
     };
     row()
         .h(28.0)
@@ -332,9 +332,11 @@ fn menu_bar(app: &App, kit: &Kit) -> rune::El {
         (MenuId::Help, "Help"),
     ] {
         let open = app.menu == Some(id);
+        let shown = menu_is_open(app, id);
+        let button = if shown { marked(label) } else { ghost(label) };
         bar = bar.child(
-            ghost(label)
-                .expanded(menu_is_open(app, id))
+            button
+                .expanded(shown)
                 .on_press(move |app: &mut App| {
                     app.menu = if open { None } else { Some(id) };
                 })
@@ -370,14 +372,16 @@ fn tab_strip(app: &App, kit: &Kit) -> rune::El {
             .h(28.0)
             .radius(kit.radius.sm);
         if active {
-            tab = tab.fill(kit.c.bg_base);
+            tab = tab
+                .fill(kit.c.bg_accent.alpha(0.14))
+                .child(el().w(3.0).h(14.0).radius(1.5).fill(kit.c.bg_accent));
         }
         tabs = tabs.child(
             tab.child(
                 text(title)
                     .font(kit.ty.ui)
                     .color(if active {
-                        kit.c.text_base
+                        kit.c.text_accent
                     } else {
                         kit.c.text_muted
                     })
@@ -588,7 +592,7 @@ fn status_line(app: &App, kit: &Kit) -> rune::El {
     } else if warnings > 0 {
         kit.c.warning.fg
     } else {
-        kit.c.text_faint
+        kit.c.text_accent
     };
     row()
         .h(28.0)

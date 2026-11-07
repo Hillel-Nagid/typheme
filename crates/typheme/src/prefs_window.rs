@@ -15,7 +15,7 @@ use rune_kit::{Kit, Switch, TextInput};
 use typheme_ui::{Mode, Palette};
 
 use crate::app::UpdateState;
-use crate::chrome::{ghost, primary, quiet, shell_kit};
+use crate::chrome::{ghost, marked, primary, shell_kit};
 use crate::prefs::{EditorFont, Preferences, PrefsSection, ThemePreference};
 
 static LINK: OnceLock<PrefsLink> = OnceLock::new();
@@ -159,7 +159,7 @@ pub fn prefs_view(window: &PrefsWindow, _: &mut rune::Cx<PrefsWindow>) -> rune::
     for (index, label) in sections.iter().enumerate() {
         let selected = PrefsSection::ALL.get(index).copied() == Some(window.section);
         let button = if selected {
-            quiet(*label)
+            marked(*label)
         } else {
             ghost(*label)
         };
@@ -233,7 +233,11 @@ fn editor_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
         } else {
             (*label).to_owned()
         };
-        let button = if selected { quiet(shown) } else { ghost(shown) };
+        let button = if selected {
+            marked(shown)
+        } else {
+            ghost(shown)
+        };
         font_row = font_row.child(
             button
                 .on_press(move |window: &mut PrefsWindow| {
@@ -349,7 +353,11 @@ fn appearance_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
         } else {
             label.to_owned()
         };
-        let button = if selected { quiet(shown) } else { ghost(shown) };
+        let button = if selected {
+            marked(shown)
+        } else {
+            ghost(shown)
+        };
         row_el = row_el.child(
             button
                 .on_press(move |window: &mut PrefsWindow| window.draft.theme = theme)

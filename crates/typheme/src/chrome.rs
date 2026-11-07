@@ -33,8 +33,14 @@ pub fn shell_kit(dark: bool, palette: &Palette) -> Kit {
     colors.text_contrast = palette.accent_on;
     colors.submit_fg = palette.accent_on;
     colors.bg_icon_button_contrast = palette.accent;
+    colors.border_focus = palette.accent;
+    // Hover and press are a light accent wash, so a control shows color only while it is hot.
+    colors.hover = palette.accent.alpha(0.10);
+    colors.pressed = palette.accent.alpha(0.18);
     colors.danger.fg = palette.danger;
     colors.warning.fg = palette.warning;
+    colors.warning.bg = palette.frozen_bg;
+    colors.warning.icon = palette.frozen;
     kit
 }
 
@@ -50,8 +56,22 @@ pub fn quiet(label: impl Into<String>) -> Button {
         .control_size(ControlSize::Small)
 }
 
+/// The accent fill at the same size as a ghost control, for the active choice.
+pub fn marked(label: impl Into<String>) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+}
+
 pub fn primary(label: impl Into<String>) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
+}
+
+/// Warm ink for a state that is not the accent, such as a frozen preview.
+pub fn warm(label: impl Into<String>) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Warning)
+        .control_size(ControlSize::Small)
 }
