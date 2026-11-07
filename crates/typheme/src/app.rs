@@ -48,6 +48,7 @@ pub struct App {
     pub typst_version: String,
     latest_generation: Arc<AtomicU64>,
     lsp: Option<LspClient>,
+    lsp_starting: bool,
     pub lsp_pair: String,
     pub menu: Option<MenuId>,
     pub recent: Vec<PathBuf>,
@@ -72,9 +73,15 @@ pub struct App {
     preview_nav_lock: bool,
     bus: Bus,
     spell_ticket: u64,
+    last_title: String,
+    /// Rasterized preview pages kept per draft so a tab switch does not redraw SVG.
+    /// The fingerprint covers the page bytes, because a progressive compile
+    /// publishes the same generation twice and the second result must replace the first.
+    preview_rasters: HashMap<String, (u64, Vec<PageImage>)>,
     save_versions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
+#[derive(Clone)]
 pub struct PageImage {
     pub pixels: Pixels,
     pub width: f32,
@@ -125,6 +132,7 @@ enum Note {
     Update(Result<(String, bool), String>),
     PollLsp,
     PollOpen,
+    LspReady(Result<LspClient, String>),
     ClearFlash,
     DirtyClose {
         tab: usize,
@@ -245,6 +253,7 @@ impl App {
             typst_version,
             latest_generation: Arc::new(AtomicU64::new(0)),
             lsp,
+            lsp_starting: false,
             lsp_pair,
             menu: None,
             recent: Vec::new(),
@@ -270,6 +279,8 @@ impl App {
             bus: Bus::new(),
             spell_ticket: 0,
             save_versions: Arc::new(Mutex::new(HashMap::new())),
+            last_title: String::new(),
+            preview_rasters: HashMap::new(),
         };
         app.apply_preferences();
         if let Some(path) = app.doc().path.clone() {
@@ -317,11 +328,17 @@ impl App {
             changed |= self.apply_prefs_command(command, tx);
         }
         let offset = self.preview.borrow().scroll_y();
-        let page = self.preview.borrow().active_page_for_offset(offset);
+        let detected = self.preview.borrow().active_page_for_offset(offset);
+        let count = self.doc().preview.page_count;
+        let page = if count > 0 {
+            detected.clamp(1, count)
+        } else {
+            self.doc().preview.page
+        };
         if !self.preview_nav_lock
             && !self.doc().preview.mode.is_frozen()
+            && count > 0
             && self.doc().preview.page != page
-            && self.doc().preview.page_count > 0
         {
             self.doc_mut().preview.set_active_page_from_viewport(page);
             changed = true;
@@ -892,6 +909,39 @@ impl App {
     }
 
     fn insert(&mut self, text: &str, tx: &mut Tx) {
+        if let Some(ch) = text.chars().next().filter(|_| text.chars().count() == 1) {
+            let caret = self.doc().session.selection().caret_offset();
+            let range = self.doc().session.selection().range();
+            let selected =
+                (range.end > range.start).then(|| self.doc().session.buffer().slice(range));
+            match typheme_editor::pair_action(
+                &self.doc().session.buffer().as_text(),
+                caret,
+                selected.as_deref(),
+                ch,
+            ) {
+                Some(typheme_editor::PairAction::Skip) => {
+                    self.doc_mut().session.move_to(caret + 1, false);
+                    self.sync_editor();
+                    self.reveal_caret(tx);
+                    tx.instant();
+                    tx.live_only();
+                    return;
+                }
+                Some(typheme_editor::PairAction::Insert { text, retreat }) => {
+                    self.doc_mut().session.insert(&text);
+                    if retreat > 0 {
+                        let caret = self.doc().session.selection().caret_offset();
+                        self.doc_mut()
+                            .session
+                            .move_to(caret.saturating_sub(retreat), false);
+                    }
+                    self.after_edit(tx);
+                    return;
+                }
+                None => {}
+            }
+        }
         self.doc_mut().session.insert(text);
         self.after_edit(tx);
     }
@@ -979,10 +1029,21 @@ impl App {
         self.sync_lsp();
         self.follow_preview();
         self.reveal_caret(tx);
-        self.schedule_compile(Duration::from_millis(180));
+        self.schedule_compile(Duration::from_millis(40));
         self.schedule_spell();
         self.schedule_autosave();
-        tx.set_title(self.doc().title());
+        let title = self.doc().title();
+        let title_changed = self.last_title != title;
+        if title_changed {
+            self.last_title = title.clone();
+            tx.set_title(title);
+        }
+        // The glyph buffer updates on its own. Rebuilding the chrome on every
+        // character is what made typing hitch.
+        tx.instant();
+        if !title_changed {
+            tx.live_only();
+        }
     }
 
     fn sync_editor(&self) {
@@ -1034,11 +1095,13 @@ impl App {
     fn sync_lsp(&mut self) {
         let text = self.doc().session.buffer().as_text();
         let version = self.doc().session.version();
-        let needs_restart = self
-            .lsp
-            .as_mut()
-            .is_none_or(|client| client.sync_document(&text, version).is_err());
-        if !needs_restart {
+        if let Some(client) = self.lsp.as_mut()
+            && client.sync_document(&text, version).is_ok()
+        {
+            return;
+        }
+        self.lsp = None;
+        if self.lsp_starting {
             return;
         }
         let toolchain = self
@@ -1047,19 +1110,16 @@ impl App {
             .ok()
             .and_then(|backend| backend.active_toolchain().cloned());
         let Some(toolchain) = toolchain else {
-            self.lsp = None;
             self.lsp_pair = "LSP unavailable".into();
             return;
         };
-        self.lsp = LspClient::start(&toolchain.executable, &toolchain.version).ok();
-        self.lsp_pair = self
-            .lsp
-            .as_ref()
-            .map(|client| client.pair_identity.clone())
-            .unwrap_or_else(|| "LSP unavailable".into());
-        if let Some(client) = &mut self.lsp {
-            let _ = client.sync_document(&text, version);
-        }
+        self.lsp_starting = true;
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let started = LspClient::start(&toolchain.executable, &toolchain.version)
+                .map_err(|error| error.to_string());
+            bus.push(Note::LspReady(started));
+        });
     }
 
     fn schedule_compile(&mut self, delay: Duration) {
@@ -1322,13 +1382,20 @@ impl App {
             self.active -= 1;
         }
         self.pending_close = None;
-        self.sync_editor();
+        let text = self.doc().session.buffer().as_text();
+        let selection = self.doc().session.selection();
+        let arriving = self.doc().draft_id.clone();
+        if !self.editor.restore_draft(&arriving, &text, selection) {
+            self.sync_editor();
+        }
         self.sync_lsp();
         self.schedule_compile(Duration::ZERO);
         self.reload_preview_from_document();
     }
 
     fn add_document(&mut self, document: Document) {
+        let leaving = self.doc().draft_id.clone();
+        self.editor.retain_draft(&leaving);
         self.documents.push(document);
         self.active = self.documents.len() - 1;
         self.sync_editor();
@@ -1340,8 +1407,15 @@ impl App {
         if index >= self.documents.len() || index == self.active {
             return;
         }
+        let leaving = self.doc().draft_id.clone();
+        self.editor.retain_draft(&leaving);
         self.active = index;
-        self.sync_editor();
+        let text = self.doc().session.buffer().as_text();
+        let selection = self.doc().session.selection();
+        let arriving = self.doc().draft_id.clone();
+        if !self.editor.restore_draft(&arriving, &text, selection) {
+            self.sync_editor();
+        }
         self.sync_lsp();
         self.reload_preview_from_document();
     }
@@ -1572,6 +1646,15 @@ impl App {
     }
 
     fn refresh_pages(&mut self) {
+        let fingerprint = self.preview_fingerprint();
+        let draft = self.doc().draft_id.clone();
+        if let Some((cached, pages)) = self.preview_rasters.get(&draft)
+            && *cached == fingerprint
+            && !pages.is_empty()
+        {
+            self.pages = pages.clone();
+            return;
+        }
         let count = self.preview.borrow().page_count();
         let mut pages = Vec::with_capacity(count);
         for index in 0..count {
@@ -1589,7 +1672,29 @@ impl App {
                 height,
             });
         }
+        if !pages.is_empty() {
+            self.preview_rasters
+                .insert(draft, (fingerprint, pages.clone()));
+        }
         self.pages = pages;
+    }
+
+    /// Changes when the compiled page bytes change, even within one generation.
+    fn preview_fingerprint(&self) -> u64 {
+        let preview = &self.doc().preview;
+        let mut hash = preview.generation.0 ^ ((preview.pages.len() as u64) << 32);
+        for page in &preview.pages {
+            hash = hash
+                .wrapping_mul(0x9E37_79B1_85EB_CA87)
+                .wrapping_add(page.width as u64)
+                .wrapping_mul(0x9E37_79B1_85EB_CA87)
+                .wrapping_add(page.height as u64)
+                .wrapping_mul(0x9E37_79B1_85EB_CA87)
+                .wrapping_add(page.png.len() as u64)
+                .wrapping_mul(0x9E37_79B1_85EB_CA87)
+                .wrapping_add(page.svg.as_ref().map(|svg| svg.len() as u64).unwrap_or(0));
+        }
+        hash
     }
 
     fn apply_note(&mut self, note: Note, tx: &mut Tx) -> bool {
@@ -1701,6 +1806,23 @@ impl App {
                 self.typst_update = UpdateState::Failed;
                 self.compile_error = Some(error);
                 self.mirror_prefs_status();
+                true
+            }
+            Note::LspReady(result) => {
+                self.lsp_starting = false;
+                match result {
+                    Ok(mut client) => {
+                        let text = self.doc().session.buffer().as_text();
+                        let version = self.doc().session.version();
+                        let _ = client.sync_document(&text, version);
+                        self.lsp_pair = client.pair_identity.clone();
+                        self.lsp = Some(client);
+                    }
+                    Err(_) => {
+                        self.lsp = None;
+                        self.lsp_pair = "LSP unavailable".into();
+                    }
+                }
                 true
             }
             Note::PollLsp => self.poll_lsp(),

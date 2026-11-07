@@ -9,6 +9,8 @@ mod document;
 mod lsp;
 mod prefs;
 mod prefs_window;
+#[cfg(test)]
+mod profile;
 mod shell;
 mod view;
 

@@ -3,6 +3,7 @@
 //! Frozen keeps the last scroll offset and ignores later viewport updates. SVG pages
 //! rasterize through resvg so zoom stays sharp; PNG pages decode once.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use typheme_preview::{FollowMode, SourceRegion};
@@ -12,6 +13,7 @@ struct PageSurface {
     size: (f32, f32),
     svg: Option<Arc<[u8]>>,
     png: Arc<[u8]>,
+    raster: RefCell<Option<(u32, u32, Vec<u8>)>>,
 }
 
 type PageBytes = (u32, u32, Arc<[u8]>, Option<Arc<[u8]>>);
@@ -25,6 +27,7 @@ pub struct PreviewModel {
     follow: FollowMode,
     scroll_y: f32,
     viewport: (f32, f32),
+    device_scale: f32,
 }
 
 impl PreviewModel {
@@ -38,6 +41,7 @@ impl PreviewModel {
             follow: FollowMode::Live,
             scroll_y: 0.0,
             viewport: (500.0, 700.0),
+            device_scale: 1.0,
         }
     }
 
@@ -57,6 +61,7 @@ impl PreviewModel {
                     size: (*w as f32, *h as f32),
                     svg: svg.clone(),
                     png: Arc::clone(png),
+                    raster: RefCell::new(None),
                 })
                 .collect();
             self.source_regions = regions.to_vec();
@@ -174,18 +179,42 @@ impl PreviewModel {
             .collect()
     }
 
+    /// Device pixels per point. The page image is rasterized at this scale.
+    pub fn set_device_scale(&mut self, scale: f32) {
+        let scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        if (self.device_scale - scale).abs() > 0.01 {
+            self.device_scale = scale;
+            for page in &self.pages {
+                *page.raster.borrow_mut() = None;
+            }
+        }
+    }
+
     pub fn page_rgba(&self, index: usize) -> Option<(u32, u32, Vec<u8>)> {
         let page = self.pages.get(index)?;
         let (_, scale, _) = self.layout_metrics();
-        let width = (page.size.0 * scale).round().max(1.0) as u32;
-        let height = (page.size.1 * scale).round().max(1.0) as u32;
-        if let Some(svg) = &page.svg {
-            return rasterize_svg(svg, width, height);
+        let pixel = self.device_scale.max(1.0);
+        let width = (page.size.0 * scale * pixel).round().max(1.0) as u32;
+        let height = (page.size.1 * scale * pixel).round().max(1.0) as u32;
+        if let Some((cached_w, cached_h, rgba)) = page.raster.borrow().as_ref()
+            && *cached_w == width
+            && *cached_h == height
+        {
+            return Some((width, height, rgba.clone()));
         }
-        if page.png.is_empty() {
-            return None;
-        }
-        decode_png(&page.png)
+        let rgba = if let Some(svg) = &page.svg {
+            rasterize_svg(svg, width, height).map(|(_, _, rgba)| rgba)
+        } else if page.png.is_empty() {
+            None
+        } else {
+            decode_png(&page.png).map(|(_, _, rgba)| rgba)
+        }?;
+        *page.raster.borrow_mut() = Some((width, height, rgba.clone()));
+        Some((width, height, rgba))
     }
 
     pub fn source_offset_at(&self, x: f32, mut y: f32) -> Option<usize> {

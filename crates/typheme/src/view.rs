@@ -30,7 +30,10 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("hebrew alef", "א"),
 ];
 
-pub fn view(app: &App, _: &mut rune::Cx<App>) -> rune::El {
+pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
+    let scale = cx.env().scale.max(1.0);
+    app.editor.set_scale(scale);
+    app.preview.borrow_mut().set_device_scale(scale);
     let p = app.palette();
     let kit = shell_kit(app.mode == Mode::Dark, &p);
     let mut shell = col().w_full().h_full().fill(kit.c.page);

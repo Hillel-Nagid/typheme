@@ -5,6 +5,7 @@
 //! fling can update pixels without rebuilding the document.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use rune::Pixels;
@@ -27,6 +28,8 @@ pub struct EditorSurface {
     flash: Cell<Option<(usize, usize)>>,
     scroll_y: Cell<f32>,
     viewport: Cell<(f32, f32)>,
+    /// Device pixels per logical point. The raster is this many texels per point.
+    scale: Cell<f32>,
     font_size: Cell<f32>,
     show_lines: Cell<bool>,
     ink: Cell<[u8; 4]>,
@@ -40,6 +43,22 @@ pub struct EditorSurface {
     warning: Cell<[u8; 4]>,
     pixels: Pixels,
     goal_x: Cell<Option<f32>>,
+    /// Logical content height, recomputed when the raster changes.
+    content_h: Cell<f32>,
+    /// Last painted frame, so a tab switch can put it back without rasterizing again.
+    painted: RefCell<Option<(u32, u32, Vec<u8>)>>,
+    drafts: RefCell<HashMap<String, DraftRaster>>,
+}
+
+struct DraftRaster {
+    text: String,
+    selection: Selection,
+    scroll_y: f32,
+    viewport: (f32, f32),
+    scale: f32,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 impl EditorSurface {
@@ -56,6 +75,7 @@ impl EditorSurface {
             flash: Cell::new(None),
             scroll_y: Cell::new(0.0),
             viewport: Cell::new((640.0, 600.0)),
+            scale: Cell::new(1.0),
             font_size: Cell::new(FONT_SIZE_EDITOR),
             show_lines: Cell::new(true),
             ink: Cell::new([0; 4]),
@@ -69,6 +89,9 @@ impl EditorSurface {
             warning: Cell::new([0; 4]),
             pixels: Pixels::new(),
             goal_x: Cell::new(None),
+            content_h: Cell::new(1.0),
+            painted: RefCell::new(None),
+            drafts: RefCell::new(HashMap::new()),
         };
         surface.apply_colors(palette);
         surface.paint();
@@ -160,6 +183,23 @@ impl EditorSurface {
     }
 
     /// Integer scroll keeps the raster origin on whole pixels.
+    /// Rasterize at the window's device scale so glyphs are one texel per screen pixel.
+    pub fn set_scale(&self, scale: f32) {
+        let scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        if (self.scale.get() - scale).abs() > 0.01 {
+            self.scale.set(scale);
+            self.paint();
+        }
+    }
+
+    fn device(&self) -> f32 {
+        self.scale.get().max(1.0)
+    }
+
     pub fn set_viewport(&self, offset_y: f32, width: f32, height: f32) {
         let offset_y = offset_y.max(0.0).floor();
         let width = width.max(1.0).floor();
@@ -176,20 +216,30 @@ impl EditorSurface {
     }
 
     pub fn content_height(&self) -> f32 {
+        self.content_h.get().max(1.0)
+    }
+
+    fn remember_height(&self) {
         let text = self.text();
         let width = self.layout_width();
-        self.engine
+        let height = self
+            .engine
             .borrow_mut()
             .content_height(self.input(&text, width))
+            / self.device();
+        self.content_h.set(height.max(1.0));
     }
 
     pub fn scroll_for_caret(&self) -> Option<f32> {
         let text = self.text();
         let width = self.layout_width();
-        let rect = self.engine.borrow_mut().caret_rect(
+        let mut rect = self.engine.borrow_mut().caret_rect(
             self.input(&text, width),
             self.selection.borrow().head_caret(),
         );
+        let scale = self.device();
+        rect.y /= scale;
+        rect.height /= scale;
         scroll_offset_for_rect(rect, self.scroll_y.get(), self.viewport.get().1)
     }
 
@@ -217,9 +267,11 @@ impl EditorSurface {
     pub fn hit(&self, x: f32, y: f32) -> Caret {
         let text = self.text();
         let width = self.layout_width();
-        self.engine
-            .borrow_mut()
-            .hit_test(self.input(&text, width), (x - self.gutter()).max(0.0), y)
+        self.engine.borrow_mut().hit_test(
+            self.input(&text, width),
+            (x - self.gutter()).max(0.0) * self.device(),
+            y * self.device(),
+        )
     }
 
     pub fn move_visual(&self, caret: Caret, direction: VisualDirection) -> Caret {
@@ -263,17 +315,64 @@ impl EditorSurface {
         gutter_width_for_lines(self.text.borrow().lines().count().max(1))
     }
 
+    /// Remember the visible raster under `id` before another document replaces it.
+    pub fn retain_draft(&self, id: &str) {
+        let Some((width, height, rgba)) = self.painted.borrow().clone() else {
+            return;
+        };
+        self.drafts.borrow_mut().insert(
+            id.to_owned(),
+            DraftRaster {
+                text: self.text.borrow().clone(),
+                selection: *self.selection.borrow(),
+                scroll_y: self.scroll_y.get(),
+                viewport: self.viewport.get(),
+                scale: self.scale.get(),
+                width,
+                height,
+                rgba,
+            },
+        );
+    }
+
+    /// Put a retained raster back when the document and the viewport still match.
+    pub fn restore_draft(&self, id: &str, text: &str, selection: Selection) -> bool {
+        let drafts = self.drafts.borrow();
+        let Some(draft) = drafts.get(id) else {
+            return false;
+        };
+        let same_view = draft.viewport == self.viewport.get()
+            && (draft.scale - self.scale.get()).abs() < 0.01
+            && (draft.scroll_y - self.scroll_y.get()).abs() < 0.5;
+        if !same_view || draft.text != text || draft.selection != selection {
+            return false;
+        }
+        let width = draft.width;
+        let height = draft.height;
+        let rgba = draft.rgba.clone();
+        drop(drafts);
+        *self.text.borrow_mut() = text.to_owned();
+        *self.selection.borrow_mut() = selection;
+        *self.painted.borrow_mut() = Some((width, height, rgba.clone()));
+        self.pixels.set(width, height, rgba);
+        self.remember_height();
+        true
+    }
+
     pub fn paint(&self) {
         let (width, height, rgba) = self.render();
         if width > 0 && height > 0 {
+            *self.painted.borrow_mut() = Some((width, height, rgba.clone()));
             self.pixels.set(width, height, rgba);
+            self.remember_height();
         }
     }
 
     pub fn render(&self) -> (u32, u32, Vec<u8>) {
         let (view_w, view_h) = self.viewport.get();
-        let width = view_w.max(1.0).floor() as u32;
-        let height = view_h.max(1.0).floor() as u32;
+        let scale = self.device();
+        let width = (view_w * scale).round().max(1.0) as u32;
+        let height = (view_h * scale).round().max(1.0) as u32;
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
         fill(&mut rgba, self.paper.get());
         let text = self.text();
@@ -281,14 +380,14 @@ impl EditorSurface {
         let layout_w = self.layout_width();
         let pixmap = self.engine.borrow_mut().rasterize_window(
             self.input(&text, layout_w),
-            self.scroll_y.get(),
-            view_h,
+            self.scroll_y.get() * scale,
+            view_h * scale,
             self.ink.get(),
         );
         blit(
             &mut rgba,
             (width, height),
-            (gutter as i32, 0),
+            ((gutter * scale) as i32, 0),
             &pixmap.pixels,
             (pixmap.width, pixmap.height),
         );
@@ -339,8 +438,9 @@ impl EditorSurface {
         ranges: &[Range<usize>],
         color: [u8; 4],
     ) {
-        let gutter = self.gutter();
-        let scroll = self.scroll_y.get();
+        let scale = self.device();
+        let gutter = self.gutter() * scale;
+        let scroll = self.scroll_y.get() * scale;
         for rect in self.overlay_rects(ranges) {
             fill_rect(
                 rgba,
@@ -359,8 +459,9 @@ impl EditorSurface {
     }
 
     fn paint_squiggles(&self, rgba: &mut [u8], width: u32, height: u32) {
-        let gutter = self.gutter();
-        let scroll = self.scroll_y.get();
+        let scale = self.device();
+        let gutter = self.gutter() * scale;
+        let scroll = self.scroll_y.get() * scale;
         let mut ordered = self.diagnostics.borrow().clone();
         ordered.sort_by_key(|diagnostic| match diagnostic.severity {
             DiagnosticSeverity::Warning => 0u8,
@@ -409,8 +510,8 @@ impl EditorSurface {
             rgba,
             (width, height),
             (
-                (rect.x + self.gutter()).round() as i32,
-                (rect.y - self.scroll_y.get()).round() as i32,
+                (rect.x + self.gutter() * self.device()).round() as i32,
+                (rect.y - self.scroll_y.get() * self.device()).round() as i32,
             ),
             (
                 rect.width.ceil().max(1.0) as u32,
@@ -433,7 +534,9 @@ impl EditorSurface {
         else {
             return;
         };
-        let scroll = self.scroll_y.get();
+        let scale = self.device();
+        let scroll = self.scroll_y.get() * scale;
+        let gutter = gutter * scale;
         let mut wash = self.accent.get();
         wash[3] = 15;
         fill_rect(
@@ -452,6 +555,8 @@ impl EditorSurface {
         if gutter <= 0.5 {
             return;
         }
+        let scale = self.device();
+        let gutter = gutter * scale;
         fill_rect(
             rgba,
             (width, height),
@@ -467,8 +572,8 @@ impl EditorSurface {
             self.hairline.get(),
         );
         let text = self.text();
-        let scroll = self.scroll_y.get();
-        let view_h = self.viewport.get().1;
+        let scroll = self.scroll_y.get() * scale;
+        let view_h = self.viewport.get().1 * scale;
         let layout_w = self.layout_width();
         let current = self
             .engine
@@ -499,10 +604,11 @@ impl EditorSurface {
     fn overlay_rects(&self, ranges: &[Range<usize>]) -> Vec<TextRect> {
         let text = self.text();
         let width = self.layout_width();
-        let scroll = self.scroll_y.get();
-        let view_h = self.viewport.get().1;
-        let y0 = (scroll - 32.0).max(0.0);
-        let y1 = scroll + view_h + 32.0;
+        let scale = self.device();
+        let scroll = self.scroll_y.get() * scale;
+        let view_h = self.viewport.get().1 * scale;
+        let y0 = (scroll - 32.0 * scale).max(0.0);
+        let y1 = scroll + view_h + 32.0 * scale;
         let mut rects = Vec::new();
         let mut engine = self.engine.borrow_mut();
         for range in ranges {
@@ -520,11 +626,12 @@ impl EditorSurface {
     }
 
     fn input<'a>(&self, text: &'a str, width: f32) -> FrameInput<'a> {
+        let scale = self.device();
         FrameInput {
             text,
             epoch: self.epoch.get(),
-            width,
-            font_size: self.font_size.get(),
+            width: (width * scale).max(1.0),
+            font_size: self.font_size.get() * scale,
         }
     }
 
