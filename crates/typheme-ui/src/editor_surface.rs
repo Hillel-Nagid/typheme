@@ -240,6 +240,24 @@ impl EditorSurface {
         self.content_h.set(height.max(1.0));
     }
 
+    /// Where a completion box should sit: just under the caret, in the editor's
+    /// content coordinates (gutter included, not scrolled away).
+    pub fn caret_popup_origin(&self) -> (f32, f32) {
+        let text = self.text();
+        let width = self.layout_width();
+        let mut rect = self.engine.borrow_mut().caret_rect(
+            self.input(&text, width),
+            self.selection.borrow().head_caret(),
+        );
+        let scale = self.device();
+        rect.x /= scale;
+        rect.y /= scale;
+        rect.height /= scale;
+        let x = (self.gutter() + rect.x).max(0.0);
+        let y = rect.y + rect.height;
+        (x, y)
+    }
+
     pub fn scroll_for_caret(&self) -> Option<f32> {
         let text = self.text();
         let width = self.layout_width();
@@ -322,7 +340,10 @@ impl EditorSurface {
         if !self.show_lines.get() {
             return 0.0;
         }
-        gutter_width_for_lines(self.text.borrow().lines().count().max(1))
+        gutter_width_for_lines(
+            self.text.borrow().lines().count().max(1),
+            self.font_size.get(),
+        )
     }
 
     /// Remember the visible raster under `id` before another document replaces it.
@@ -605,9 +626,24 @@ impl EditorSurface {
                 self.faint.get()
             };
             let label = (span.index + 1).to_string();
-            let y = (span.top - scroll).floor() as i32 + 4;
-            let x = (gutter - 8.0 - label.len() as f32 * 6.0).max(4.0) as i32;
-            draw_digits(rgba, width, height, x, y, &label, ink);
+            let digit = gutter_digit_scale(self.font_size.get());
+            let device = scale.round().max(1.0) as i32;
+            let cell = digit * device;
+            let advance = 6 * cell;
+            let y = (span.top - scroll).floor() as i32
+                + ((span.height - 7.0 * cell as f32) / 2.0).max(1.0) as i32;
+            let x = (gutter as i32 - 6 * device - label.len() as i32 * advance).max(4 * device);
+            draw_digits(
+                rgba,
+                (width, height),
+                DigitPen {
+                    x,
+                    y,
+                    cell,
+                    color: ink,
+                },
+                &label,
+            );
         }
     }
 
@@ -666,9 +702,23 @@ pub fn scroll_offset_for_rect(rect: TextRect, offset_y: f32, viewport_h: f32) ->
     }
 }
 
-pub fn gutter_width_for_lines(line_count: usize) -> f32 {
+/// How many logical pixels one cell of the 5×7 digit bitmap covers.
+/// The glyph is about as tall as the editor font. A 15px font is 14px (2×).
+/// Scale 1 is the old one-pixel glyph; rounding up to 3× made a 21px bitmap.
+pub fn gutter_digit_scale(font_size: f32) -> i32 {
+    let px = font_size.max(1.0);
+    ((px / 7.0).round() as i32).max(2)
+}
+
+/// Pixel height of a gutter digit at `font_size`.
+pub fn gutter_digit_height(font_size: f32) -> i32 {
+    7 * gutter_digit_scale(font_size)
+}
+
+pub fn gutter_width_for_lines(line_count: usize, font_size: f32) -> f32 {
     let digits = ((line_count.max(1) as f32).log10().floor() as u32) + 1;
-    (28.0 + digits as f32 * 8.0).clamp(40.0, 56.0)
+    let advance = 6.0 * gutter_digit_scale(font_size) as f32;
+    8.0 + digits as f32 * advance + 8.0
 }
 
 pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
@@ -815,25 +865,29 @@ fn dots(rgba: &mut [u8], width: u32, height: u32, x: i32, y: i32, span: u32, col
     }
 }
 
-fn draw_digits(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
+struct DigitPen {
     x: i32,
     y: i32,
-    text: &str,
+    cell: i32,
     color: [u8; 4],
-) {
+}
+
+fn draw_digits(rgba: &mut [u8], canvas: (u32, u32), pen: DigitPen, text: &str) {
+    let cell = pen.cell.max(1);
+    let advance = 6 * cell;
     for (index, ch) in text.chars().enumerate() {
         for (row, bits) in digit_bits(ch).iter().enumerate() {
             for col in 0..5 {
                 if bits & (1 << (4 - col)) != 0 {
                     fill_rect(
                         rgba,
-                        (width, height),
-                        (x + index as i32 * 6 + col, y + row as i32),
-                        (1, 1),
-                        color,
+                        canvas,
+                        (
+                            pen.x + index as i32 * advance + col * cell,
+                            pen.y + row as i32 * cell,
+                        ),
+                        (cell as u32, cell as u32),
+                        pen.color,
                     );
                 }
             }
@@ -915,10 +969,32 @@ mod tests {
     }
 
     #[test]
-    fn gutter_width_grows_with_line_digits() {
-        assert!((gutter_width_for_lines(9) - 40.0).abs() < f32::EPSILON);
-        assert!(gutter_width_for_lines(100) > gutter_width_for_lines(9));
-        assert!(gutter_width_for_lines(10_000) <= 56.0);
+    fn gutter_digits_match_the_body_text() {
+        let scale = gutter_digit_scale(15.0);
+        let height = gutter_digit_height(15.0);
+        assert_eq!(
+            scale, 2,
+            "a 15px font is a 2× digit, not the 3× giant bitmap"
+        );
+        assert!(
+            (height - 15).abs() <= 2,
+            "digit height {height}px should match the 15px body"
+        );
+        assert_ne!(height, 7, "not the old one-pixel 5×7 glyph");
+        assert_ne!(height, 21, "not the 3× bitmap that overshot the body");
+        let large = gutter_digit_height(28.0);
+        assert!(
+            (large - 28).abs() <= 3,
+            "digits stay with the font size, got {large}px at 28px"
+        );
+        let one = gutter_width_for_lines(9, 15.0);
+        let three = gutter_width_for_lines(100, 15.0);
+        assert!(one >= 28.0, "one digit still has padding, got {one}");
+        assert!(three > one);
+        assert!(
+            gutter_width_for_lines(10_000, 15.0) > 56.0,
+            "four digits are not squeezed back down"
+        );
     }
 
     #[test]

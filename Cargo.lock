@@ -5298,6 +5298,7 @@ dependencies = [
  "anyhow",
  "png 0.18.1",
  "rfd",
+ "ropey",
  "rune",
  "rune-kit",
  "serde",
@@ -5308,6 +5309,7 @@ dependencies = [
  "typheme-preview",
  "typheme-typst",
  "typheme-ui",
+ "winit",
 ]
 
 [[package]]

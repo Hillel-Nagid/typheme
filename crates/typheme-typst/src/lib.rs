@@ -188,9 +188,15 @@ impl ProductionBackend {
         &mut self,
         req: CompileReq,
         on_partial: impl FnMut(PreviewEvent),
+        mut keep_going: impl FnMut() -> bool,
     ) -> Result<PreviewEvent, TypstError> {
+        if !keep_going() {
+            return Err(TypstError::Process("compile superseded".into()));
+        }
         match self {
-            Self::Sidecar(backend) => backend.compile_preview_progressive(req, on_partial),
+            Self::Sidecar(backend) => {
+                backend.compile_preview_progressive(req, on_partial, keep_going)
+            }
             Self::InProcess(backend) => {
                 let event = backend.compile_preview(req)?;
                 Ok(event)
@@ -252,6 +258,23 @@ pub(crate) fn approximate_source_regions(source: &str, pages: &[PagePixmap]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_pagebreak_produces_two_pages() {
+        let mut backend = InProcessBackend::default();
+        let event = backend
+            .compile_preview(CompileReq {
+                source: "Hello\n#pagebreak()\nWorld\n".into(),
+                generation: 1,
+                assets: Vec::new(),
+            })
+            .expect("compile");
+        assert_eq!(
+            event.pages.len(),
+            2,
+            "one #pagebreak() is two preview pages"
+        );
+    }
 
     #[test]
     fn compiles_typst_to_page_pixmap() {

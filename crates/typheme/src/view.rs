@@ -12,30 +12,17 @@ use typheme_ui::tokens::Mode;
 use typheme_ui::{Command, Palette, first_command, matching_commands};
 
 use crate::app::{App, Drawer, MenuId};
-use crate::chrome::{ghost, marked, quiet, shell_kit, warm};
+use crate::chrome::{ghost, marked, quiet, shell_kit};
 use crate::prefs::ThemePreference;
-
-const SYMBOLS: &[(&str, &str)] = &[
-    ("alpha", "α"),
-    ("beta", "β"),
-    ("gamma", "γ"),
-    ("lambda", "λ"),
-    ("sum", "∑"),
-    ("integral", "∫"),
-    ("arrow right", "→"),
-    ("arrow left", "←"),
-    ("not equal", "≠"),
-    ("approximately", "≈"),
-    ("infinity", "∞"),
-    ("hebrew alef", "א"),
-];
 
 pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
     let scale = cx.env().scale.max(1.0);
     app.editor.set_scale(scale);
     app.preview.borrow_mut().set_device_scale(scale);
-    let p = app.palette();
-    let kit = shell_kit(app.mode == Mode::Dark, &p);
+    app.observe_system_dark(cx.env().system_dark);
+    let dark = app.effective_dark();
+    let p = Palette::for_mode(if dark { Mode::Dark } else { Mode::Light });
+    let kit = shell_kit(dark, &p);
     let mut shell = col().w_full().h_full().fill(kit.c.page);
     if !app.focus_mode {
         shell = shell.child(menu_bar(app, &kit));
@@ -44,9 +31,6 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
     if app.doc().find.open {
         shell = shell.child(find_bar(app, &kit));
     }
-    if app.symbol_picker {
-        shell = shell.child(symbol_bar(app, &kit));
-    }
     if app.command_palette {
         shell = shell.child(command_bar(app, &kit));
     }
@@ -54,9 +38,6 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
         shell = shell.child(about_bar(&kit));
     }
     shell = shell.child(workspace(app, &kit, p).grow(1.0).min_h(0.0).w_full());
-    if !app.focus_mode {
-        shell = shell.child(status_line(app, &kit));
-    }
     if app.menu.is_some() {
         shell = shell.child(menu_layer(app, &kit));
     }
@@ -68,7 +49,10 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .on_layout(|app: &mut App, rect| app.note_width(rect[2]));
+        .on_layout(|app: &mut App, rect| {
+            app.note_width(rect[2]);
+            app.sync_os_theme();
+        });
     if let Some(drawer) = app.drawer {
         body = body.child(structure_drawer(app, drawer, kit));
         body = body.child(
@@ -81,9 +65,10 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
                 }),
         );
     }
+    let editor_share = if app.preview_visible { app.split } else { 1.0 };
     body = body.child(
         editor_pane(app, kit, p)
-            .grow(app.split)
+            .grow(editor_share)
             .min_w(0.0)
             .min_h(0.0)
             .h_full(),
@@ -106,12 +91,13 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
                 .h_full(),
         );
     }
+    let pad = if app.focus_mode { 0.0 } else { 16.0 };
     let mut column = col()
         .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
-        .gap(10.0)
+        .padding(pad)
+        .gap(if app.focus_mode { 0.0 } else { 10.0 })
         .child(body.grow(1.0).min_h(0.0));
     if app.diagnostics_open && !app.focus_mode {
         column = column.child(diagnostics(app, kit));
@@ -150,8 +136,8 @@ fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                         app.editor
                             .set_viewport(app.editor.scroll_y(), rect[2], rect[3]);
                     })
-                    .child(
-                        el().h(height).w_full().child(
+                    .child({
+                        let mut sheet = el().h(height).w_full().child(
                             el().key("editor-paper")
                                 .sticky_top(0.0)
                                 .h(paper_h)
@@ -164,8 +150,15 @@ fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                                 .ime_cursor()
                                 .on_key(|app: &mut App, event, tx| app.editor_keys(event, tx))
                                 .on_drag(|app: &mut App, drag, tx| app.editor_drag(drag, tx)),
-                        ),
-                    ),
+                        );
+                        if !app.completions.is_empty() {
+                            let (x, y) = app.editor.caret_popup_origin();
+                            let room = (app.editor.viewport_size().0 - 220.0).max(0.0);
+                            sheet = sheet
+                                .child(completion_popup(app, kit).absolute(x.min(room), y + 2.0));
+                        }
+                        sheet
+                    }),
             ),
         &kit.elevation.raised,
     )
@@ -187,10 +180,13 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
     let mut pages = el().w(content_w.max(1.0)).h(content_h.max(1.0));
     if app.pages.is_empty() {
         pages = pages.child(
-            text("Compiling preview…")
-                .font(kit.ty.ui)
-                .color(kit.c.text_faint)
-                .absolute(16.0, 16.0),
+            text(preview_status(
+                app.preview_busy,
+                app.compile_error.as_deref(),
+            ))
+            .font(kit.ty.ui)
+            .color(kit.c.text_faint)
+            .absolute(16.0, 16.0),
         );
     }
     for (index, page) in app.pages.iter().enumerate() {
@@ -213,6 +209,22 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                     }
                 }),
         );
+        if let Some(region) = app
+            .doc()
+            .preview
+            .highlight
+            .filter(|region| region.page == index)
+            && let Some((pixel_w, pixel_h)) = app.preview.borrow().page_pixel_size(index)
+        {
+            let sx = width / pixel_w.max(1.0);
+            let sy = height / pixel_h.max(1.0);
+            pages = pages.child(
+                el().absolute(x + region.x * sx, y + region.y * sy)
+                    .w((region.width * sx).max(4.0))
+                    .h((region.height * sy).max(3.0))
+                    .fill(p.accent.alpha(0.28)),
+            );
+        }
     }
     let mut scroller = col()
         .key("preview-scroll")
@@ -253,9 +265,20 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
         )
 }
 
+fn tool_cluster(kit: &Kit) -> rune::El {
+    row()
+        .h(32.0)
+        .center_y()
+        .gap(2.0)
+        .px(4.0)
+        .fill(kit.c.layer_02)
+        .radius(kit.radius.md)
+        .border(1.0, kit.c.border_muted)
+}
+
 fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
     let follow = app.doc().preview.mode;
-    let label = match follow {
+    let live_label = match follow {
         FollowMode::Live => "Live",
         FollowMode::Frozen => "Frozen",
     };
@@ -264,62 +287,100 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
         app.doc().preview.page,
         app.doc().preview.page_count
     );
-    let frozen_nav = follow.is_frozen();
     let zoom = app.preview.borrow().zoom_percent();
     let zoom_label = if zoom == 100 {
         "Fit".to_owned()
     } else {
         format!("{zoom}%")
     };
-    let follow_button = if frozen_nav {
-        warm(label)
-    } else {
-        marked(label)
-    };
-    row()
-        .h(28.0)
-        .center_y()
-        .gap(6.0)
+    let (issues, issue_color) = issue_chip(app, kit);
+    let zoom_group = tool_cluster(kit)
         .child(
-            follow_button
-                .on_press(|app: &mut App| app.toggle_frozen())
-                .build(kit),
-        )
-        .child(el().grow(1.0))
-        .child(
-            ghost("−")
+            quiet("−")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomOut, tx))
                 .build(kit),
         )
         .child(
-            ghost(zoom_label)
+            quiet(zoom_label)
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomFit, tx))
                 .build(kit),
         )
         .child(
-            ghost("+")
+            quiet("+")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomIn, tx))
                 .build(kit),
-        )
+        );
+    let page_group = tool_cluster(kit)
         .child(
-            ghost("‹")
-                .on_press_tx(|app: &mut App, tx| {
-                    if !app.doc().preview.mode.is_frozen() {
-                        app.prev_page(tx);
-                    }
-                })
+            quiet("‹")
+                .on_press_tx(|app: &mut App, tx| app.prev_page(tx))
                 .build(kit),
         )
-        .child(text(page).font(kit.ty.small).color(kit.c.text_muted))
+        .child(text(page).font(kit.ty.ui).color(kit.c.text_base).px(6.0))
         .child(
-            ghost("›")
-                .on_press_tx(|app: &mut App, tx| {
-                    if !app.doc().preview.mode.is_frozen() {
-                        app.next_page(tx);
-                    }
-                })
+            quiet("›")
+                .on_press_tx(|app: &mut App, tx| app.next_page(tx))
+                .build(kit),
+        );
+    row()
+        .h(40.0)
+        .center_y()
+        .gap(8.0)
+        .px(4.0)
+        .child(
+            marked(live_label)
+                .on_press(|app: &mut App| app.toggle_frozen())
                 .build(kit),
         )
+        .child(zoom_group)
+        .child(page_group)
+        .child(el().grow(1.0))
+        .child(
+            text(issues)
+                .font(kit.ty.small)
+                .color(issue_color)
+                .px(8.0)
+                .on_press(|app: &mut App| app.diagnostics_open = !app.diagnostics_open),
+        )
+}
+
+fn issue_chip(app: &App, kit: &Kit) -> (String, rune::Color) {
+    if let Some(error) = &app.compile_error {
+        let line = error.lines().next().unwrap_or(error).trim();
+        let end = line
+            .char_indices()
+            .nth(72)
+            .map(|(index, _)| index)
+            .unwrap_or(line.len());
+        return (format!("Preview · {}", &line[..end]), kit.c.danger.fg);
+    }
+    let rows = diagnostic_rows(app);
+    let errors = rows.iter().filter(|row| row.0).count();
+    let warnings = rows.len() - errors;
+    if errors > 0 {
+        (format!("{errors} errors"), kit.c.danger.fg)
+    } else if warnings > 0 {
+        (format!("{warnings} warnings"), kit.c.warning.fg)
+    } else {
+        ("No issues".to_owned(), kit.c.text_faint)
+    }
+}
+
+/// What the empty preview shows. A failed compile must not stay on "Compiling".
+pub fn preview_status(busy: bool, error: Option<&str>) -> String {
+    if let Some(error) = error {
+        let line = error.lines().next().unwrap_or(error).trim();
+        let end = line
+            .char_indices()
+            .nth(160)
+            .map(|(index, _)| index)
+            .unwrap_or(line.len());
+        format!("Preview failed: {}", &line[..end])
+    } else if busy {
+        "Compiling preview…".to_owned()
+    } else {
+        "No preview".to_owned()
+    }
 }
 
 fn menu_bar(app: &App, kit: &Kit) -> rune::El {
@@ -328,13 +389,12 @@ fn menu_bar(app: &App, kit: &Kit) -> rune::El {
         .center_y()
         .px(8.0)
         .gap(2.0)
-        .fill(kit.c.layer_01);
+        .fill(kit.c.layer_01)
+        .child(el().w(18.0).h(18.0).pixels(&app.window_mark));
     for (id, label) in [
         (MenuId::File, "File"),
         (MenuId::Edit, "Edit"),
         (MenuId::View, "View"),
-        (MenuId::Document, "Document"),
-        (MenuId::Help, "Help"),
     ] {
         let open = app.menu == Some(id);
         let shown = menu_is_open(app, id);
@@ -348,7 +408,14 @@ fn menu_bar(app: &App, kit: &Kit) -> rune::El {
                 .build(kit),
         );
     }
-    bar
+    bar.child(
+        ghost("Typst docs")
+            .on_press_tx(|app: &mut App, tx| {
+                app.menu = None;
+                app.run_command(Command::TypstDocs, tx);
+            })
+            .build(kit),
+    )
 }
 
 fn menu_is_open(app: &App, id: MenuId) -> bool {
@@ -480,37 +547,28 @@ fn find_bar(app: &App, kit: &Kit) -> rune::El {
         )
 }
 
-fn symbol_bar(app: &App, kit: &Kit) -> rune::El {
-    let query = app.symbol_query.text.to_lowercase();
-    let mut bar = row()
+fn completion_popup(app: &App, kit: &Kit) -> rune::El {
+    let mut list = col()
         .fill(kit.c.layer_01)
-        .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .child(
-            TextInput::new(&app.symbol_query)
-                .placeholder("Symbol")
-                .width(Some(160.0))
-                .on_edit(|app: &mut App| &mut app.symbol_query)
-                .build(kit),
-        );
-    for (name, symbol) in SYMBOLS
-        .iter()
-        .filter(|(name, symbol)| {
-            query.is_empty() || name.contains(&query) || symbol.contains(&query)
-        })
-        .take(8)
-    {
-        let label = format!("{symbol} {name}");
-        let symbol = (*symbol).to_owned();
-        bar = bar.child(
+        .border(1.0, kit.c.border_muted)
+        .radius(kit.radius.md)
+        .px(6.0)
+        .py(4.0)
+        .gap(2.0);
+    for (index, item) in app.completions.iter().enumerate().take(8) {
+        let label = item.label.to_owned();
+        let button = if index == app.completion_index {
+            marked(label)
+        } else {
             ghost(label)
-                .on_press_tx(move |app: &mut App, tx| app.insert_symbol(&symbol, tx))
+        };
+        list = list.child(
+            button
+                .on_press_tx(move |app: &mut App, tx| app.accept_completion(index, tx))
                 .build(kit),
         );
     }
-    bar
+    list
 }
 
 fn command_bar(app: &App, kit: &Kit) -> rune::El {
@@ -581,44 +639,6 @@ fn about_bar(kit: &Kit) -> rune::El {
                 .on_press(|app: &mut App| app.about = false)
                 .build(kit),
         )
-}
-
-fn status_line(app: &App, kit: &Kit) -> rune::El {
-    let rows = diagnostic_rows(app);
-    let errors = rows.iter().filter(|row| row.0).count();
-    let warnings = rows.len() - errors;
-    let issues = if errors == 0 && warnings == 0 {
-        "0 issues".to_owned()
-    } else {
-        format!("{errors} errors · {warnings} warnings")
-    };
-    let issue_color = if errors > 0 {
-        kit.c.danger.fg
-    } else if warnings > 0 {
-        kit.c.warning.fg
-    } else {
-        kit.c.text_accent
-    };
-    row()
-        .h(28.0)
-        .center_y()
-        .px(12.0)
-        .gap(12.0)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
-        .child(
-            text(app.status_line())
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        )
-        .child(el().grow(1.0))
-        .child(
-            text(issues)
-                .font(kit.ty.small)
-                .color(issue_color)
-                .on_press(|app: &mut App| app.diagnostics_open = !app.diagnostics_open),
-        )
-        .child(text("LF").font(kit.ty.small).color(kit.c.text_faint))
 }
 
 fn structure_drawer(app: &App, drawer: Drawer, kit: &Kit) -> rune::El {
@@ -842,8 +862,6 @@ fn menu_layer(app: &App, kit: &Kit) -> rune::El {
         MenuId::File | MenuId::Recent => 8.0,
         MenuId::Edit => 52.0,
         MenuId::View | MenuId::Zoom => 96.0,
-        MenuId::Document => 150.0,
-        MenuId::Help => 230.0,
     };
     el().absolute(0.0, 0.0)
         .w_full()
@@ -879,6 +897,9 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
             run("Save As", "Ctrl+Alt+S", Command::SaveAs),
             run("Close", "Ctrl+W", Command::Close),
             run("Export PDF", "", Command::ExportPdf),
+            run("Typst docs", "", Command::TypstDocs),
+            ("Choose Typst…".into(), "", MenuCommand::Toolchain),
+            run("About Typheme", "", Command::About),
             ("Exit".into(), "", MenuCommand::Exit),
         ],
         MenuId::Recent => {
@@ -906,8 +927,8 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
         MenuId::View => vec![
             run("Preview", "Ctrl+P", Command::TogglePreview),
             run("Outline", "", Command::ToggleOutline),
-            run("Labels", "Ctrl+Shift+L", Command::ToggleLabels),
-            run("Diagnostics", "Ctrl+Shift+M", Command::ToggleDiagnostics),
+            run("Labels", "Ctrl+L", Command::ToggleLabels),
+            run("Diagnostics", "Ctrl+`", Command::ToggleDiagnostics),
             (
                 if app.preferences.show_line_numbers {
                     "✓ Line numbers".into()
@@ -927,13 +948,6 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
             run("Zoom in", "Ctrl+=", Command::ZoomIn),
             run("Zoom out", "Ctrl+-", Command::ZoomOut),
             run("Actual size", "", Command::ZoomActual),
-        ],
-        MenuId::Document => vec![run("Insert symbol…", "Ctrl+Shift+P", Command::InsertSymbol)],
-        MenuId::Help => vec![
-            run("Typst docs", "", Command::TypstDocs),
-            ("Choose Typst…".into(), "", MenuCommand::Toolchain),
-            ("Theme".into(), "", MenuCommand::Theme),
-            run("About Typheme", "", Command::About),
         ],
     }
 }
@@ -970,14 +984,28 @@ impl App {
 
     pub fn toggle_theme(&mut self) {
         self.menu = None;
-        self.preferences.theme = match self.preferences.theme {
-            ThemePreference::Light => ThemePreference::Dark,
-            ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
+        let dark = self.effective_dark();
+        self.preferences.theme = if dark {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
         };
-        self.mode = match self.preferences.theme {
-            ThemePreference::Dark => typheme_ui::Mode::Dark,
-            _ => typheme_ui::Mode::Light,
-        };
+        self.sync_os_theme();
+        self.painted_dark.set(self.mode == typheme_ui::Mode::Dark);
         self.editor.set_palette(self.palette());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_status;
+
+    #[test]
+    fn a_failed_compile_is_not_left_on_compiling() {
+        let failed = preview_status(false, Some("error: unknown variable: cases"));
+        assert!(failed.contains("Preview failed"));
+        assert!(!failed.contains("Compiling"));
+        assert_eq!(preview_status(true, None), "Compiling preview…");
+        assert_eq!(preview_status(false, None), "No preview");
     }
 }

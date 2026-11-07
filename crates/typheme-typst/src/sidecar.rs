@@ -36,15 +36,31 @@ impl SidecarBackend {
         &self.toolchain
     }
 
-    fn write_source(&self, source: &str) -> Result<(), TypstError> {
-        let temp = self.root.join("main.typ.tmp");
-        fs::write(&temp, source.as_bytes())?;
+    fn write_source(&mut self, source: &str) -> Result<(), TypstError> {
+        // `typst watch` keeps main.typ open. Deleting it and renaming a temp
+        // file over the top fails on Windows, so the sidecar stays on the
+        // first partial source (for example "Hello\n#p"). Release the watcher,
+        // then overwrite the bytes in place.
+        self.stop_watcher();
         let target = self.root.join("main.typ");
-        if target.exists() {
-            fs::remove_file(&target)?;
+        overwrite_main_typ(&target, source)
+    }
+
+    fn stop_watcher(&mut self) {
+        let Some(mut child) = self.watcher.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
-        fs::rename(temp, target)?;
-        Ok(())
+        #[cfg(not(windows))]
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn write_assets(&self, assets: &[AssetFile]) -> Result<(), TypstError> {
@@ -98,13 +114,73 @@ impl SidecarBackend {
     }
 
     fn clear_pages(&self) -> Result<(), TypstError> {
-        for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
-            if is_page_svg(&path) || is_page_png(&path) {
-                fs::remove_file(path)?;
+        for _ in 0..5 {
+            let mut stuck = false;
+            for entry in fs::read_dir(&self.root)? {
+                let path = entry?.path();
+                if (is_page_svg(&path) || is_page_png(&path)) && fs::remove_file(&path).is_err() {
+                    stuck = true;
+                }
             }
+            if !stuck {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
+    }
+
+    /// Wait until the first page file exists and its byte length has settled.
+    /// Later pages are left for the full compile so a long document can show
+    /// page 1 without waiting for the rest.
+    fn wait_for_first_page(
+        &mut self,
+        deadline_in: Duration,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<PagePixmap>, TypstError> {
+        let deadline = Instant::now() + deadline_in;
+        let mut last_len = 0usize;
+        let mut stable_since = None::<Instant>;
+        loop {
+            if !keep_going() {
+                return Err(TypstError::Process("compile superseded".into()));
+            }
+            if let Some(child) = &mut self.watcher
+                && let Some(status) = child.try_wait()?
+            {
+                self.watcher = None;
+                return Err(TypstError::Process(format!(
+                    "Typst watch exited unexpectedly with {status}"
+                )));
+            }
+            let pages = read_pages(&self.root)?;
+            let len = pages
+                .first()
+                .map(|page| {
+                    page.svg
+                        .as_ref()
+                        .map(|svg| svg.len())
+                        .unwrap_or(page.png.len())
+                })
+                .unwrap_or(0);
+            if len > 32 {
+                if len == last_len {
+                    let since = stable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(30) {
+                        return Ok(vec![pages.into_iter().next().expect("first page")]);
+                    }
+                } else {
+                    last_len = len;
+                    stable_since = None;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(TypstError::Process(format!(
+                    "Typst watch timed out waiting for the first page (saw {last_len} bytes)"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     /// Wait until at least `min_pages` exist and the count has been stable briefly.
@@ -113,11 +189,15 @@ impl SidecarBackend {
         min_pages: usize,
         stable_for: Duration,
         deadline_in: Duration,
+        keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<PagePixmap>, TypstError> {
         let deadline = Instant::now() + deadline_in;
         let mut last_count = 0usize;
         let mut stable_since = None::<Instant>;
         loop {
+            if !keep_going() {
+                return Err(TypstError::Process("compile superseded".into()));
+            }
             if let Some(child) = &mut self.watcher
                 && let Some(status) = child.try_wait()?
             {
@@ -154,7 +234,12 @@ impl SidecarBackend {
     /// Wait until Typst finishes writing every page. Returning on the first page
     /// truncates long documents (e.g. summary.typ) to a partial page list.
     fn wait_for_pages(&mut self) -> Result<Vec<PagePixmap>, TypstError> {
-        self.wait_for_min_pages(1, Duration::from_millis(120), Duration::from_secs(120))
+        self.wait_for_min_pages(
+            1,
+            Duration::from_millis(120),
+            Duration::from_secs(120),
+            &mut || true,
+        )
     }
 
     fn compile_pages_once(&self) -> Result<Vec<PagePixmap>, TypstError> {
@@ -215,9 +300,9 @@ impl SidecarBackend {
 
 impl TypstBackend for SidecarBackend {
     fn compile_preview(&mut self, req: CompileReq) -> Result<PreviewEvent, TypstError> {
-        self.clear_pages()?;
-        self.write_assets(&req.assets)?;
         self.write_source(&req.source)?;
+        self.write_assets(&req.assets)?;
+        self.clear_pages()?;
         // One-shot compile waits for every page; watch alone races and returns early.
         let pages = self.compile_pages_once().or_else(|error| {
             self.ensure_watcher()?;
@@ -235,8 +320,8 @@ impl TypstBackend for SidecarBackend {
     }
 
     fn export_pdf(&mut self, req: ExportReq) -> Result<PathBuf, TypstError> {
-        self.write_assets(&req.assets)?;
         self.write_source(&req.source)?;
+        self.write_assets(&req.assets)?;
         let output = Command::new(&self.toolchain.executable)
             .current_dir(&self.root)
             .args(["compile", "main.typ"])
@@ -261,26 +346,50 @@ impl SidecarBackend {
         &mut self,
         req: CompileReq,
         mut on_partial: impl FnMut(PreviewEvent),
+        mut keep_going: impl FnMut() -> bool,
     ) -> Result<PreviewEvent, TypstError> {
-        self.clear_pages()?;
-        self.write_assets(&req.assets)?;
+        if !keep_going() {
+            return Err(TypstError::Process("compile superseded".into()));
+        }
         self.write_source(&req.source)?;
+        self.write_assets(&req.assets)?;
+        self.clear_pages()?;
         self.ensure_watcher()?;
-        if let Ok(pages) =
-            self.wait_for_min_pages(1, Duration::from_millis(40), Duration::from_secs(12))
-            && !pages.is_empty()
-        {
-            let source_regions = approximate_source_regions(&req.source, &pages);
-            on_partial(PreviewEvent {
-                generation: req.generation,
-                pages,
-                diagnostics: Vec::new(),
-                source_regions,
-            });
+        // Publish page 1 as soon as its file stops growing. Waiting for the
+        // page *count* to settle held a long document on "Compiling preview…"
+        // until Typst had written every page.
+        match self.wait_for_first_page(Duration::from_secs(8), &mut keep_going) {
+            Ok(pages) if !pages.is_empty() => {
+                let source_regions = approximate_source_regions(&req.source, &pages);
+                on_partial(PreviewEvent {
+                    generation: req.generation,
+                    pages,
+                    diagnostics: Vec::new(),
+                    source_regions,
+                });
+            }
+            Err(error) if is_superseded(&error) => return Err(error),
+            _ => {}
+        }
+        if !keep_going() {
+            return Err(TypstError::Process("compile superseded".into()));
         }
         let pages = self.compile_pages_once().or_else(|error| {
-            self.wait_for_pages().map_err(|wait_error| {
-                TypstError::Process(format!("{error}; watch fallback: {wait_error}"))
+            if !keep_going() {
+                return Err(TypstError::Process("compile superseded".into()));
+            }
+            self.wait_for_min_pages(
+                1,
+                Duration::from_millis(120),
+                Duration::from_secs(120),
+                &mut keep_going,
+            )
+            .map_err(|wait_error| {
+                if is_superseded(&wait_error) {
+                    wait_error
+                } else {
+                    TypstError::Process(format!("{error}; watch fallback: {wait_error}"))
+                }
             })
         })?;
         let source_regions = approximate_source_regions(&req.source, &pages);
@@ -295,21 +404,36 @@ impl SidecarBackend {
 
 impl Drop for SidecarBackend {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.watcher {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            #[cfg(not(windows))]
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop_watcher();
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Replace `main.typ` in place. A delete-then-rename leaves the previous
+/// bytes behind when the file is open, which is how a live compile got stuck
+/// on `Hello\n#p`.
+pub(crate) fn overwrite_main_typ(target: &Path, source: &str) -> Result<(), TypstError> {
+    let mut last_error = None;
+    for attempt in 0..10 {
+        match fs::write(target, source.as_bytes()) {
+            Ok(()) => {
+                if fs::read_to_string(target).ok().as_deref() == Some(source) {
+                    return Ok(());
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+        if attempt + 1 < 10 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Err(TypstError::Process(format!(
+        "could not write {}: {}",
+        target.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "contents stayed stale".into())
+    )))
 }
 
 fn read_pages(root: &Path) -> Result<Vec<PagePixmap>, TypstError> {
@@ -397,6 +521,10 @@ fn svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+fn is_superseded(error: &TypstError) -> bool {
+    matches!(error, TypstError::Process(message) if message == "compile superseded")
+}
+
 fn unique_suffix() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -472,6 +600,7 @@ mod tests {
                     assets: Vec::new(),
                 },
                 |_| {},
+                || true,
             )
             .expect("updated page");
         let svg = preview.pages[0].svg.as_ref().expect("svg");
@@ -518,6 +647,108 @@ mod tests {
                 .iter()
                 .all(|page| page.svg.as_ref().is_some_and(|svg| !svg.is_empty())),
             "every page should carry non-empty SVG"
+        );
+    }
+
+    #[test]
+    fn first_page_arrives_before_the_pagebreak_set() {
+        let Some(path) = super::super::toolchain::path_candidates()
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let toolchain = probe(path, ToolchainSource::Path).expect("probe Typst");
+        let mut backend = SidecarBackend::new(toolchain).expect("sidecar");
+        let mut partial_pages = 0usize;
+        let preview = backend
+            .compile_preview_progressive(
+                CompileReq {
+                    source: "Hello\n#pagebreak()\nWorld\n".into(),
+                    generation: 3,
+                    assets: Vec::new(),
+                },
+                |event| partial_pages = event.pages.len(),
+                || true,
+            )
+            .expect("two pages");
+        assert_eq!(preview.pages.len(), 2, "#pagebreak() must yield two pages");
+        assert_eq!(
+            partial_pages, 1,
+            "the first page must be published before the rest of the document"
+        );
+    }
+
+    #[test]
+    fn overwrite_replaces_a_partial_hash() {
+        let root = std::env::temp_dir().join(format!(
+            "typheme-partial-hash-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&root).expect("temp dir");
+        let target = root.join("main.typ");
+        fs::write(&target, "Hello\n#p").expect("partial source");
+        let held = fs::File::open(&target).expect("hold the file open");
+        overwrite_main_typ(&target, "Hello\n#pagebreak()\nWorld\n").expect("overwrite");
+        let written = fs::read_to_string(&target).expect("read source");
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            written.contains("#pagebreak()") && written.contains("World"),
+            "compile source stopped at a partial #p: {written:?}"
+        );
+        assert!(
+            !written.ends_with("#p"),
+            "compile source stopped at a partial #p: {written:?}"
+        );
+    }
+
+    #[test]
+    fn compile_source_does_not_stop_at_a_partial_hash() {
+        let Some(path) = super::super::toolchain::path_candidates()
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let toolchain = probe(path, ToolchainSource::Path).expect("probe Typst");
+        let mut backend = SidecarBackend::new(toolchain).expect("sidecar");
+        backend
+            .compile_preview(CompileReq {
+                source: "Hello\n".into(),
+                generation: 1,
+                assets: Vec::new(),
+            })
+            .expect("first page");
+        backend.write_source("Hello\n#p").expect("partial source");
+        let stuck = fs::read_to_string(backend.root.join("main.typ")).expect("partial read");
+        assert!(
+            stuck.ends_with("#p"),
+            "setup should leave the sidecar on a partial #p, got {stuck:?}"
+        );
+        let full = "Hello\n#pagebreak()\nWorld\n";
+        let preview = backend
+            .compile_preview(CompileReq {
+                source: full.into(),
+                generation: 2,
+                assets: Vec::new(),
+            })
+            .expect("second compile sees the full buffer");
+        let written = fs::read_to_string(backend.root.join("main.typ")).expect("main.typ");
+        assert!(
+            written.contains("#pagebreak()") && written.contains("World"),
+            "compile source stopped at a partial #p: {written:?}"
+        );
+        assert!(
+            !written.ends_with("#p"),
+            "compile source stopped at a partial #p: {written:?}"
+        );
+        assert_eq!(
+            preview.pages.len(),
+            2,
+            "#pagebreak() in unsaved text is two pages, got {}",
+            preview.pages.len()
         );
     }
 }

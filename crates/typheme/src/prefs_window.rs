@@ -176,7 +176,7 @@ pub fn prefs_view(window: &PrefsWindow, _: &mut rune::Cx<PrefsWindow>) -> rune::
     }
     let body = match window.section {
         PrefsSection::Editor => editor_section(window, &kit),
-        PrefsSection::Preview => preview_section(&kit),
+        PrefsSection::Preview => preview_section(window, &kit),
         PrefsSection::Appearance => appearance_section(window, &kit),
         PrefsSection::Typst => typst_section(window, &kit),
         PrefsSection::Files => files_section(window, &kit),
@@ -319,7 +319,7 @@ fn editor_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
         )
 }
 
-fn preview_section(kit: &Kit) -> rune::El {
+fn preview_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
     col()
         .gap(8.0)
         .child(
@@ -328,15 +328,21 @@ fn preview_section(kit: &Kit) -> rune::El {
                 .color(kit.c.text_base),
         )
         .child(
-            text("Default mode: Live (Frozen stays on the preview header).")
+            text("Frozen keeps the current pages and does not refresh them while you edit.")
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted),
         )
-        .child(
-            text("Follow caret: on when Live")
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        )
+        .child(toggle(
+            kit,
+            "prefs-follow-caret",
+            window.draft.follow_caret,
+            if window.draft.follow_caret {
+                "Follow caret in preview: On"
+            } else {
+                "Follow caret in preview: Off"
+            },
+            |window: &mut PrefsWindow| window.draft.follow_caret = !window.draft.follow_caret,
+        ))
 }
 
 fn appearance_section(window: &PrefsWindow, kit: &Kit) -> rune::El {

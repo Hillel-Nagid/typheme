@@ -69,7 +69,8 @@ pub fn primary(label: impl Into<String>) -> Button {
         .control_size(ControlSize::Regular)
 }
 
-/// Warm ink for a state that is not the accent, such as a frozen preview.
+/// Warm ink for a compact control that is not the accent.
+#[allow(dead_code)]
 pub fn warm(label: impl Into<String>) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Warning)
