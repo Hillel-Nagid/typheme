@@ -50,6 +50,12 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    /// Cheap snapshot. The rope shares its chunks, so a key can hand the document
+    /// to another thread without copying the text on the UI thread.
+    pub fn clone_rope(&self) -> Rope {
+        self.rope.clone()
+    }
+
     pub fn find_all(&self, query: &str) -> Vec<Range<usize>> {
         crate::search::find_all(&self.rope, query, true)
     }

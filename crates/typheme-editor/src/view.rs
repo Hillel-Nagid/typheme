@@ -643,6 +643,7 @@ impl LayoutEngine {
         let carry = Carry::from_byte(self.view.carry.get(line).copied().unwrap_or(0));
         let (isolated, _) = isolate_line(&logical, carry);
         let start_char = self.view.line_chars.get(line).copied().unwrap_or(0);
+        self.syntax_carry = carry;
         let rows = self.layout_rows(
             isolated.as_ref(),
             self.view.width,
@@ -700,6 +701,7 @@ impl LayoutEngine {
         let carry = Carry::from_byte(self.view.carry.get(line).copied().unwrap_or(0));
         let (isolated, _) = isolate_line(&logical, carry);
         let start_char = self.view.line_chars.get(line).copied().unwrap_or(0);
+        self.syntax_carry = carry;
         let _ = self.layout_rows(
             isolated.as_ref(),
             self.view.width,

@@ -101,10 +101,12 @@ impl Document {
             .min(self.find.matches.len().saturating_sub(1));
     }
 
+    #[allow(dead_code)]
     pub fn refresh_settings(&mut self) {
+        // The outline index is parsed off the UI thread. This stays on the key
+        // path and only reads the modeline.
         let text = self.session.buffer().as_text();
         self.settings = parse_modeline(&text);
-        self.structure = StructureIndex::parse(&text);
     }
 
     pub fn current_match(&self) -> Option<Range<usize>> {
@@ -170,6 +172,7 @@ impl Document {
         };
     }
 
+    #[allow(dead_code)]
     pub fn draft_payload(&self) -> DraftPayload {
         DraftPayload {
             id: self.draft_id.clone(),

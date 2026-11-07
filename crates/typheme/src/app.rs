@@ -3,15 +3,17 @@
 //! Async work (compile, save, toolchain) posts [`Note`]s that `poll` applies on
 //! the UI thread. The editor buffer itself stays on ropey + cosmic-text.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rune::{Drag, FileDialogOptions, Key, KeyEvent, Phase, Pixels, TextEdit, Tx, Waker};
-use typheme_editor::{Caret, VisualDirection};
+use typheme_editor::{Caret, Completion, StructureIndex, VisualDirection};
+use typheme_preview::SourceRegion;
 use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
     SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest,
@@ -21,9 +23,9 @@ use typheme_ui::{
     Command, EditorSurface, Mode, Palette, PreviewModel, line_range_at, word_range_at,
 };
 
-use crate::document::{Document, SavePayload};
+use crate::document::{Document, DraftPayload, SavePayload};
 use crate::lsp::LspClient;
-use crate::prefs::{Preferences, ThemePreference};
+use crate::prefs::{Preferences, resolve_dark, system_prefers_dark};
 use crate::prefs_window::{self, PrefsCommand, PrefsSnapshot};
 use crate::shell;
 
@@ -34,11 +36,16 @@ pub struct App {
     pub documents: Vec<Document>,
     pub active: usize,
     pub editor: Rc<EditorSurface>,
+    pub window_mark: Pixels,
     pub preview: Rc<std::cell::RefCell<PreviewModel>>,
     pub pages: Vec<PageImage>,
     pub preview_visible: bool,
     pub drawer: Option<Drawer>,
-    pub symbol_picker: bool,
+    /// Typst and symbol completions for the caret. Empty hides the popup.
+    pub completions: Vec<Completion>,
+    pub completion_index: usize,
+    /// True from the moment a compile is requested until a result arrives.
+    pub preview_busy: bool,
     pub focus_mode: bool,
     pre_focus_preview: bool,
     pre_focus_drawer: Option<Drawer>,
@@ -47,7 +54,12 @@ pub struct App {
     backend: Arc<Mutex<ProductionBackend>>,
     pub typst_version: String,
     latest_generation: Arc<AtomicU64>,
-    lsp: Option<LspClient>,
+    /// Newest unsaved buffer a live compile should write. An in-flight
+    /// snapshot must not stay on a partial `#p` once this moves on.
+    pending_compile: Arc<Mutex<Option<PendingCompile>>>,
+    lsp: Arc<Mutex<Option<LspClient>>>,
+    /// LSP, preview follow, and compile scheduling. The key handler only enqueues.
+    side: Arc<SideQueue>,
     lsp_starting: bool,
     pub lsp_pair: String,
     pub menu: Option<MenuId>,
@@ -68,17 +80,20 @@ pub struct App {
     pub find_query: TextEdit,
     pub find_replace: TextEdit,
     pub command_query: TextEdit,
-    pub symbol_query: TextEdit,
     pub diag_filter: TextEdit,
     preview_nav_lock: bool,
+    /// OS dark bit reported by the window, combined with the registry/gsettings read.
+    pub(crate) os_dark: Cell<bool>,
+    pub(crate) painted_dark: Cell<bool>,
+    /// Page indexes still waiting to be rasterized, one per frame.
+    raster_todo: Vec<usize>,
+    raster_fingerprint: u64,
     bus: Bus,
-    spell_ticket: u64,
     last_title: String,
     /// Rasterized preview pages kept per draft so a tab switch does not redraw SVG.
     /// The fingerprint covers the page bytes, because a progressive compile
     /// publishes the same generation twice and the second result must replace the first.
     preview_rasters: HashMap<String, (u64, Vec<PageImage>)>,
-    save_versions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 #[derive(Clone)]
@@ -99,8 +114,6 @@ pub enum MenuId {
     File,
     Edit,
     View,
-    Document,
-    Help,
     Recent,
     Zoom,
 }
@@ -129,11 +142,26 @@ enum Note {
         version: u64,
         issues: Vec<typheme_editor::SpellingIssue>,
     },
+    Structure {
+        draft_id: String,
+        version: u64,
+        index: StructureIndex,
+    },
     Update(Result<(String, bool), String>),
     PollLsp,
     #[cfg(windows)]
     PollOpen,
     LspReady(Result<LspClient, String>),
+    /// Caret follow computed off the UI thread.
+    Follow {
+        caret: usize,
+        page: u32,
+        highlight: SourceRegion,
+    },
+    Completions {
+        version: u64,
+        items: Vec<Completion>,
+    },
     ClearFlash,
     DirtyClose {
         tab: usize,
@@ -152,6 +180,50 @@ enum DirtyCloseChoice {
 struct Bus {
     notes: Arc<Mutex<Vec<Note>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+}
+
+struct SideJob {
+    rope: ropey::Rope,
+    version: u64,
+    caret: usize,
+    draft_id: String,
+    assets: Vec<typheme_typst::AssetFile>,
+    regions: Vec<SourceRegion>,
+    follow: bool,
+    compile: bool,
+    page: u32,
+    highlight: Option<SourceRegion>,
+    spell: bool,
+    autosave: bool,
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct PendingCompile {
+    generation: u64,
+    source: String,
+    assets: Vec<typheme_typst::AssetFile>,
+}
+
+struct SideQueue {
+    job: Mutex<Option<SideJob>>,
+    cv: Condvar,
+}
+
+impl SideQueue {
+    fn new() -> Self {
+        Self {
+            job: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: SideJob) {
+        if let Ok(mut slot) = self.job.lock() {
+            *slot = Some(job);
+            self.cv.notify_one();
+        }
+    }
 }
 
 impl Bus {
@@ -243,25 +315,45 @@ impl App {
             .as_ref()
             .map(|client| client.pair_identity.clone())
             .unwrap_or_else(|| "LSP unavailable".into());
+        let lsp = Arc::new(Mutex::new(lsp));
+        let backend = Arc::new(Mutex::new(backend));
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let pending_compile = Arc::new(Mutex::new(None));
+        let side = Arc::new(SideQueue::new());
+        let save_versions = Arc::new(Mutex::new(HashMap::new()));
+        spawn_side_worker(
+            Arc::clone(&side),
+            Arc::clone(&lsp),
+            Arc::clone(&backend),
+            Arc::clone(&latest_generation),
+            Arc::clone(&pending_compile),
+            Arc::clone(&save_versions),
+            bus.clone(),
+        );
         let mut app = Self {
             mode: Mode::Light,
             documents,
             active: 0,
             editor,
+            window_mark: crate::icon::mark(),
             preview: Rc::new(std::cell::RefCell::new(PreviewModel::new())),
             pages: Vec::new(),
             preview_visible: true,
             drawer: None,
-            symbol_picker: false,
+            completions: Vec::new(),
+            completion_index: 0,
+            preview_busy: false,
             focus_mode: false,
             pre_focus_preview: true,
             pre_focus_drawer: None,
             compile_error: None,
             export_path: None,
-            backend: Arc::new(Mutex::new(backend)),
+            backend,
             typst_version,
-            latest_generation: Arc::new(AtomicU64::new(0)),
+            latest_generation,
+            pending_compile,
             lsp,
+            side,
             lsp_starting: false,
             lsp_pair,
             menu: None,
@@ -282,12 +374,13 @@ impl App {
             find_query: TextEdit::new(""),
             find_replace: TextEdit::new(""),
             command_query: TextEdit::new(""),
-            symbol_query: TextEdit::new(""),
             diag_filter: TextEdit::new(""),
             preview_nav_lock: false,
+            os_dark: Cell::new(system_prefers_dark()),
+            painted_dark: Cell::new(false),
+            raster_todo: Vec::new(),
+            raster_fingerprint: 0,
             bus,
-            spell_ticket: 0,
-            save_versions: Arc::new(Mutex::new(HashMap::new())),
             last_title: String::new(),
             preview_rasters: HashMap::new(),
         };
@@ -325,6 +418,16 @@ impl App {
         let _ = waker;
     }
 
+    /// Repaint triggers. `poll` returns true only when something on screen changed:
+    /// - a note that actually changed state (`apply_note`)
+    /// - a preferences command
+    /// - the preview page index moving because the user scrolled
+    /// - one deferred preview raster (large documents, one page per frame)
+    ///
+    /// Keystrokes do not come through here. `after_edit` paints the editor and
+    /// uses `live_only` so the chrome, preview, and outline stay off that path.
+    /// Unchanged diagnostics, an unchanged outline, and an idle poll return false
+    /// and do not present a frame.
     pub fn poll(&mut self, _time: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
         for note in self.bus.take() {
@@ -350,6 +453,9 @@ impl App {
             changed = true;
         } else if self.preview_nav_lock && page == self.doc().preview.page {
             self.preview_nav_lock = false;
+        }
+        if self.raster_one_pending() {
+            changed = true;
         }
         changed
     }
@@ -443,10 +549,37 @@ impl App {
         Palette::for_mode(self.mode)
     }
 
+    pub fn effective_dark(&self) -> bool {
+        resolve_dark(
+            self.preferences.theme,
+            self.os_dark.get() || system_prefers_dark(),
+        )
+    }
+
+    /// Remember a dark-mode bit from the window. A `true` report sticks; a light
+    /// window does not override a dark registry or `TYPHEME_DARK` read.
+    pub fn observe_system_dark(&self, reported: bool) {
+        if reported {
+            self.os_dark.set(true);
+        }
+        let dark = self.effective_dark();
+        if self.painted_dark.get() != dark {
+            self.painted_dark.set(dark);
+            let mode = if dark { Mode::Dark } else { Mode::Light };
+            self.editor.set_palette(Palette::for_mode(mode));
+        }
+    }
+
+    pub fn sync_os_theme(&mut self) {
+        let dark = self.effective_dark();
+        self.mode = if dark { Mode::Dark } else { Mode::Light };
+    }
+
     pub fn doc(&self) -> &Document {
         &self.documents[self.active]
     }
 
+    #[allow(dead_code)]
     pub fn status_line(&self) -> String {
         if let Some(error) = &self.compile_error {
             return format!("Preview error · {error}");
@@ -512,7 +645,6 @@ impl App {
             Command::ZoomIn => self.zoom_in(),
             Command::ZoomOut => self.zoom_out(),
             Command::ZoomActual => self.zoom_actual(),
-            Command::InsertSymbol => self.symbol_picker = !self.symbol_picker,
             Command::TypstDocs => {
                 let _ = tx.open_url("https://typst.app/docs/");
             }
@@ -613,10 +745,27 @@ impl App {
         self.reveal_preview(tx);
     }
 
-    pub fn insert_symbol(&mut self, symbol: &str, tx: &mut Tx) {
-        self.symbol_picker = false;
-        self.symbol_query.replace_text("");
-        self.insert(symbol, tx);
+    pub fn accept_completion(&mut self, index: usize, tx: &mut Tx) {
+        let Some(completion) = self.completions.get(index).cloned() else {
+            return;
+        };
+        let text = self.doc().session.buffer().as_text();
+        let offset = self.doc().session.selection().caret_offset();
+        let chars: Vec<char> = text.chars().collect();
+        let mut start = offset.min(chars.len());
+        while start > 0
+            && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '#' | '@' | '_'))
+        {
+            start -= 1;
+        }
+        self.doc_mut()
+            .session
+            .select(start, Caret::new(offset, typheme_editor::Affinity::After));
+        let prefix: String = chars[start..offset.min(chars.len())].iter().collect();
+        let insert = typheme_editor::accepted_insert(&prefix, &completion);
+        self.completions.clear();
+        self.doc_mut().session.insert(&insert);
+        self.after_edit(tx);
     }
 
     pub fn choose_toolchain(&mut self, tx: &mut Tx) {
@@ -703,7 +852,7 @@ impl App {
             }
             return true;
         }
-        if shift && !alt && ch == 'm' {
+        if !shift && !alt && ch == '`' {
             self.diagnostics_open = !self.diagnostics_open;
             return true;
         }
@@ -747,12 +896,8 @@ impl App {
             self.save_dialog(true, tx);
             return true;
         }
-        if shift && !alt && ch == 'l' {
+        if !shift && !alt && ch == 'l' {
             self.toggle_drawer(Drawer::Labels);
-            return true;
-        }
-        if shift && !alt && ch == 'p' {
-            self.symbol_picker = !self.symbol_picker;
             return true;
         }
         if shift && !alt && ch == 'f' {
@@ -789,6 +934,19 @@ impl App {
             Key::Right if event.mods.cmd => self.move_word(1, shift, tx),
             Key::Left => self.move_visual(VisualDirection::Left, shift, tx),
             Key::Right => self.move_visual(VisualDirection::Right, shift, tx),
+            Key::Up if !shift && !self.completions.is_empty() => {
+                self.completion_index = self.completion_index.saturating_sub(1);
+                true
+            }
+            Key::Down if !shift && !self.completions.is_empty() => {
+                let last = self.completions.len().saturating_sub(1);
+                self.completion_index = (self.completion_index + 1).min(last);
+                true
+            }
+            Key::Escape if !self.completions.is_empty() => {
+                self.completions.clear();
+                true
+            }
             Key::Up => self.move_vertical(-1, shift, tx),
             Key::Down => self.move_vertical(1, shift, tx),
             Key::PageUp => self.move_vertical(-self.editor.page_lines(), shift, tx),
@@ -828,11 +986,19 @@ impl App {
                 true
             }
             Key::Enter => {
-                self.insert("\n", tx);
+                if self.completions.is_empty() {
+                    self.insert("\n", tx);
+                } else {
+                    self.accept_completion(self.completion_index, tx);
+                }
                 true
             }
             Key::Tab => {
-                self.insert("\t", tx);
+                if self.completions.is_empty() {
+                    self.insert("\t", tx);
+                } else {
+                    self.accept_completion(self.completion_index, tx);
+                }
                 true
             }
             Key::Command(ch) if !shift && !alt && *ch == 'a' => {
@@ -1007,49 +1173,59 @@ impl App {
     }
 
     fn complete(&mut self, tx: &mut Tx) {
+        if self.completions.is_empty() {
+            self.refresh_completions();
+        }
+        if !self.completions.is_empty() {
+            self.accept_completion(self.completion_index, tx);
+        }
+    }
+
+    fn refresh_completions(&mut self) {
         let text = self.doc().session.buffer().as_text();
         let offset = self.doc().session.selection().caret_offset();
-        let Some(completion) = typheme_editor::completions(&text, offset)
-            .into_iter()
-            .next()
-        else {
-            return;
-        };
-        let chars: Vec<char> = text.chars().collect();
-        let mut start = offset.min(chars.len());
-        while start > 0
-            && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '#' | '@' | '_'))
-        {
-            start -= 1;
+        let next = typheme_editor::completions(&text, offset);
+        if next != self.completions {
+            self.completions = next;
+            self.completion_index = 0;
         }
-        self.doc_mut()
-            .session
-            .select(start, Caret::new(offset, typheme_editor::Affinity::After));
-        self.doc_mut().session.insert(completion.insert);
-        self.after_edit(tx);
     }
 
     fn after_edit(&mut self, tx: &mut Tx) {
-        self.doc_mut().refresh_settings();
+        // Rope is already updated. Paint the glyphs, then hand LSP, preview
+        // follow, and compile scheduling to the side thread.
         self.sync_editor();
-        self.sync_lsp();
-        self.follow_preview();
         self.reveal_caret(tx);
-        self.schedule_compile(Duration::from_millis(40));
-        self.schedule_spell();
-        self.schedule_autosave();
+        self.enqueue_side_work();
         let title = self.doc().title();
         let title_changed = self.last_title != title;
         if title_changed {
             self.last_title = title.clone();
             tx.set_title(title);
         }
-        // The glyph buffer updates on its own. Rebuilding the chrome on every
-        // character is what made typing hitch.
         tx.instant();
         if !title_changed {
             tx.live_only();
         }
+    }
+
+    fn enqueue_side_work(&self) {
+        let doc = self.doc();
+        self.side.push(SideJob {
+            rope: doc.session.buffer().clone_rope(),
+            version: doc.session.version(),
+            caret: doc.session.selection().caret_offset(),
+            draft_id: doc.draft_id.clone(),
+            assets: doc.assets.clone(),
+            regions: doc.preview.source_regions().to_vec(),
+            follow: self.preferences.follow_caret && !doc.preview.mode.is_frozen(),
+            compile: !doc.preview.mode.is_frozen(),
+            page: doc.preview.page,
+            highlight: doc.preview.highlight,
+            spell: self.preferences.spellcheck,
+            autosave: self.preferences.autosave && doc.session.buffer().is_dirty(),
+            path: doc.path.clone(),
+        });
     }
 
     fn sync_editor(&self) {
@@ -1094,19 +1270,28 @@ impl App {
             return;
         }
         let caret = self.doc().session.selection().caret_offset();
+        let before_page = self.doc().preview.page;
+        let before_highlight = self.doc().preview.highlight;
         self.doc_mut().preview.follow_caret(caret);
-        self.push_preview_model();
+        if self.doc().preview.page != before_page
+            || self.doc().preview.highlight != before_highlight
+        {
+            self.push_preview_model();
+        }
     }
 
     fn sync_lsp(&mut self) {
         let text = self.doc().session.buffer().as_text();
         let version = self.doc().session.version();
-        if let Some(client) = self.lsp.as_mut()
+        if let Ok(mut lsp) = self.lsp.lock()
+            && let Some(client) = lsp.as_mut()
             && client.sync_document(&text, version).is_ok()
         {
             return;
         }
-        self.lsp = None;
+        if let Ok(mut lsp) = self.lsp.lock() {
+            *lsp = None;
+        }
         if self.lsp_starting {
             return;
         }
@@ -1135,115 +1320,32 @@ impl App {
     }
 
     fn schedule_compile(&mut self, delay: Duration) {
+        self.preview_busy = true;
         let generation = self.doc_mut().preview.request_compile().0;
         self.latest_generation.store(generation, Ordering::Release);
         let source = self.doc().session.buffer().as_text();
         let assets = self.doc().assets.clone();
-        let backend = Arc::clone(&self.backend);
-        let latest = Arc::clone(&self.latest_generation);
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            if latest.load(Ordering::Acquire) != generation {
-                return;
-            }
-            let partial_bus = bus.clone();
-            let result = backend
-                .lock()
-                .map_err(|_| "Typst backend lock was poisoned".to_owned())
-                .and_then(|mut guard| {
-                    guard
-                        .compile_preview_progressive(
-                            CompileReq {
-                                source,
-                                generation,
-                                assets,
-                            },
-                            |partial| {
-                                if latest.load(Ordering::Acquire) == generation {
-                                    partial_bus.push(Note::Compiled(Ok(partial)));
-                                }
-                            },
-                        )
-                        .map_err(|error| error.to_string())
-                });
-            if latest.load(Ordering::Acquire) == generation {
-                bus.push(Note::Compiled(result));
-            }
-        });
-    }
-
-    fn schedule_spell(&mut self) {
-        if !self.preferences.spellcheck {
-            self.doc_mut().spelling.clear();
-            return;
-        }
-        self.spell_ticket = self.spell_ticket.wrapping_add(1);
-        let ticket = self.spell_ticket;
         let draft_id = self.doc().draft_id.clone();
         let version = self.doc().session.version();
-        let text = self.doc().session.buffer().as_text();
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(280));
-            let issues = typheme_editor::spellcheck(&text).1;
-            let _ = ticket;
-            bus.push(Note::Spell {
-                draft_id,
-                version,
-                issues,
-            });
-        });
-    }
-
-    fn schedule_autosave(&self) {
-        if !self.preferences.autosave || !self.doc().session.buffer().is_dirty() {
-            return;
-        }
-        let version = self.doc().session.version();
-        let draft_id = self.doc().draft_id.clone();
-        if let Ok(mut latest) = self.save_versions.lock() {
-            latest.insert(draft_id.clone(), version);
-        }
-        let versions = Arc::clone(&self.save_versions);
-        let bus = self.bus.clone();
-        let current = move || {
-            autosave_version_is_current(
-                versions
-                    .lock()
-                    .ok()
-                    .and_then(|latest| latest.get(&draft_id).copied()),
-                version,
-            )
-        };
-        if let Some(path) = self.doc().path.clone() {
-            let text = self.doc().session.buffer().as_text();
-            let assets = self.doc().assets.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
-                if !current() {
-                    return;
-                }
-                let result = SavePayload { path, text, assets }
-                    .write()
-                    .map_err(|error| error.to_string());
-                bus.push(Note::Autosaved { result, version });
-            });
-            return;
-        }
-        let payload = self.doc().draft_payload();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            if !current() {
-                return;
-            }
-            let result = payload
-                .write()
-                .map(|_| PathBuf::new())
-                .map_err(|error| error.to_string());
-            bus.push(Note::Autosaved { result, version });
+        publish_pending(
+            &self.pending_compile,
+            PendingCompile {
+                generation,
+                source: source.clone(),
+                assets: assets.clone(),
+            },
+        );
+        launch_compile(CompileLaunch {
+            generation,
+            source,
+            assets,
+            draft_id,
+            version,
+            backend: Arc::clone(&self.backend),
+            latest: Arc::clone(&self.latest_generation),
+            pending: Arc::clone(&self.pending_compile),
+            bus: self.bus.clone(),
+            delay,
         });
     }
 
@@ -1517,10 +1619,12 @@ impl App {
     }
 
     fn apply_preferences(&mut self) {
-        self.mode = match self.preferences.theme {
-            ThemePreference::Light | ThemePreference::System => Mode::Light,
-            ThemePreference::Dark => Mode::Dark,
-        };
+        let dark = resolve_dark(
+            self.preferences.theme,
+            self.os_dark.get() || system_prefers_dark(),
+        );
+        self.mode = if dark { Mode::Dark } else { Mode::Light };
+        self.painted_dark.set(dark);
         self.editor.set_palette(self.palette());
         self.editor
             .set_font_family(self.preferences.editor_font.family_name());
@@ -1607,6 +1711,9 @@ impl App {
     pub fn toggle_frozen(&mut self) {
         self.doc_mut().preview.toggle_frozen();
         self.push_preview_model();
+        if !self.doc().preview.mode.is_frozen() {
+            self.schedule_compile(Duration::ZERO);
+        }
     }
 
     pub fn prev_page(&mut self, tx: &mut Tx) {
@@ -1686,35 +1793,82 @@ impl App {
     fn refresh_pages(&mut self) {
         let fingerprint = self.preview_fingerprint();
         let draft = self.doc().draft_id.clone();
+        let count = self.preview.borrow().page_count();
         if let Some((cached, pages)) = self.preview_rasters.get(&draft)
             && *cached == fingerprint
+            && pages.len() == count
             && !pages.is_empty()
         {
             self.pages = pages.clone();
+            self.raster_todo.clear();
+            self.raster_fingerprint = fingerprint;
             return;
         }
-        let count = self.preview.borrow().page_count();
+        self.raster_fingerprint = fingerprint;
+        let current =
+            (self.doc().preview.page.saturating_sub(1) as usize).min(count.saturating_sub(1));
+        // Two pages (a `#pagebreak()`) raster now. A long document shows the
+        // current page on this frame and the rest one page per poll, so open
+        // does not sit on "Compiling preview…" while every SVG is drawn.
+        let now: Vec<usize> = if count <= 2 {
+            (0..count).collect()
+        } else {
+            vec![current]
+        };
+        self.raster_todo = (0..count).filter(|index| !now.contains(index)).collect();
         let mut pages = Vec::with_capacity(count);
         for index in 0..count {
-            let Some((width, height, rgba)) = self.preview.borrow().page_rgba(index) else {
+            if now.contains(&index)
+                && let Some(image) = self.raster_page(index)
+            {
+                pages.push(image);
                 continue;
-            };
+            }
             let frame = self.preview.borrow().page_frames().get(index).copied();
-            let pixels = Pixels::new();
-            pixels.set(width, height, rgba);
-            let (width, height) =
-                frame.map_or((width as f32, height as f32), |(_, _, w, h)| (w, h));
+            let (width, height) = frame.map_or((1.0, 1.0), |(_, _, w, h)| (w, h));
             pages.push(PageImage {
-                pixels,
+                pixels: Pixels::new(),
                 width,
                 height,
             });
         }
-        if !pages.is_empty() {
-            self.preview_rasters
-                .insert(draft, (fingerprint, pages.clone()));
-        }
         self.pages = pages;
+        if self.raster_todo.is_empty() && !self.pages.is_empty() {
+            self.preview_rasters
+                .insert(draft, (fingerprint, self.pages.clone()));
+        }
+    }
+
+    fn raster_page(&self, index: usize) -> Option<PageImage> {
+        let (width, height, rgba) = self.preview.borrow().page_rgba(index)?;
+        let frame = self.preview.borrow().page_frames().get(index).copied();
+        let pixels = Pixels::new();
+        pixels.set(width, height, rgba);
+        let (width, height) = frame.map_or((width as f32, height as f32), |(_, _, w, h)| (w, h));
+        Some(PageImage {
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    fn raster_one_pending(&mut self) -> bool {
+        let Some(index) = self.raster_todo.first().copied() else {
+            return false;
+        };
+        self.raster_todo.remove(0);
+        let Some(image) = self.raster_page(index) else {
+            return !self.raster_todo.is_empty();
+        };
+        if index < self.pages.len() {
+            self.pages[index] = image;
+        }
+        if self.raster_todo.is_empty() {
+            let draft = self.doc().draft_id.clone();
+            self.preview_rasters
+                .insert(draft, (self.raster_fingerprint, self.pages.clone()));
+        }
+        true
     }
 
     /// Changes when the compiled page bytes change, even within one generation.
@@ -1743,6 +1897,7 @@ impl App {
     fn apply_note(&mut self, note: Note, tx: &mut Tx) -> bool {
         match note {
             Note::Compiled(Ok(event)) => {
+                self.preview_busy = false;
                 self.compile_error = None;
                 self.doc_mut().preview.apply_compile(event);
                 let caret = self.doc().session.selection().caret_offset();
@@ -1753,8 +1908,25 @@ impl App {
                 true
             }
             Note::Compiled(Err(error)) => {
+                self.preview_busy = false;
                 self.compile_error = Some(error);
                 true
+            }
+            Note::Structure {
+                draft_id,
+                version,
+                index,
+            } => {
+                if self.doc().draft_id != draft_id || version != self.doc().session.version() {
+                    return false;
+                }
+                if self.doc().structure == index {
+                    return false;
+                }
+                self.doc_mut().structure = index;
+                // The outline is the only surface that reads this. A closed
+                // drawer does not need a frame.
+                self.drawer == Some(Drawer::Outline)
             }
             Note::Saved(Ok(Some(path))) => {
                 if path.extension().and_then(|ext| ext.to_str()) == Some("pdf") {
@@ -1859,13 +2031,47 @@ impl App {
                         let version = self.doc().session.version();
                         let _ = client.sync_document(&text, version);
                         self.lsp_pair = client.pair_identity.clone();
-                        self.lsp = Some(client);
+                        if let Ok(mut lsp) = self.lsp.lock() {
+                            *lsp = Some(client);
+                        }
                     }
                     Err(_) => {
-                        self.lsp = None;
+                        if let Ok(mut lsp) = self.lsp.lock() {
+                            *lsp = None;
+                        }
                         self.lsp_pair = "LSP unavailable".into();
                     }
                 }
+                true
+            }
+            Note::Follow {
+                caret,
+                page,
+                highlight,
+            } => {
+                if self.doc().session.selection().caret_offset() != caret
+                    || self.doc().preview.mode.is_frozen()
+                    || !self.preferences.follow_caret
+                {
+                    return false;
+                }
+                let changed = self.doc().preview.page != page
+                    || self.doc().preview.highlight != Some(highlight);
+                if !changed {
+                    return false;
+                }
+                self.doc_mut().preview.page = page;
+                self.doc_mut().preview.highlight = Some(highlight);
+                self.push_preview_model();
+                self.reveal_preview(tx);
+                true
+            }
+            Note::Completions { version, items } => {
+                if version != self.doc().session.version() || items == self.completions {
+                    return false;
+                }
+                self.completions = items;
+                self.completion_index = 0;
                 true
             }
             Note::PollLsp => self.poll_lsp(),
@@ -1895,14 +2101,19 @@ impl App {
     }
 
     fn poll_lsp(&mut self) -> bool {
-        let Some(client) = &self.lsp else {
-            return false;
+        let diagnostics = {
+            let Ok(lsp) = self.lsp.lock() else {
+                return false;
+            };
+            let Some(client) = lsp.as_ref() else {
+                return false;
+            };
+            let Some(found) = client.diagnostics(&self.doc().session.buffer().as_text()) else {
+                return false;
+            };
+            found
         };
-        let Some((version, diagnostics)) =
-            client.diagnostics(&self.doc().session.buffer().as_text())
-        else {
-            return false;
-        };
+        let (version, diagnostics) = diagnostics;
         if self.doc_mut().session.set_diagnostics(version, diagnostics) {
             self.sync_editor();
             true
@@ -1926,18 +2137,20 @@ impl App {
     fn apply_toolchain(&mut self, toolchain: TypstToolchain) {
         self.typst_version = toolchain.version.clone();
         let notify = self.bus.clone();
-        self.lsp = LspClient::start_watching(
+        let started = LspClient::start_watching(
             std::env::current_exe().unwrap_or(toolchain.executable.clone()),
             &toolchain.executable,
             &toolchain.version,
             move || notify.push(Note::PollLsp),
         )
         .ok();
-        self.lsp_pair = self
-            .lsp
+        self.lsp_pair = started
             .as_ref()
             .map(|client| client.pair_identity.clone())
             .unwrap_or_else(|| "LSP unavailable".into());
+        if let Ok(mut lsp) = self.lsp.lock() {
+            *lsp = started;
+        }
         match SidecarBackend::new(toolchain) {
             Ok(sidecar) => {
                 self.backend = Arc::new(Mutex::new(ProductionBackend::Sidecar(sidecar)));
@@ -1962,6 +2175,260 @@ impl App {
     fn doc_mut(&mut self) -> &mut Document {
         &mut self.documents[self.active]
     }
+}
+
+fn spawn_side_worker(
+    side: Arc<SideQueue>,
+    lsp: Arc<Mutex<Option<LspClient>>>,
+    backend: Arc<Mutex<ProductionBackend>>,
+    latest: Arc<AtomicU64>,
+    pending: Arc<Mutex<Option<PendingCompile>>>,
+    save_versions: Arc<Mutex<HashMap<String, u64>>>,
+    bus: Bus,
+) {
+    std::thread::spawn(move || {
+        loop {
+            {
+                let Ok(slot) = side.job.lock() else {
+                    return;
+                };
+                let mut slot = slot;
+                while slot.is_none() {
+                    let Ok(next) = side.cv.wait(slot) else {
+                        return;
+                    };
+                    slot = next;
+                }
+            }
+            // Collapse a burst onto the newest key, off the UI thread.
+            std::thread::sleep(Duration::from_millis(40));
+            let Some(job) = side.job.lock().ok().and_then(|mut slot| slot.take()) else {
+                continue;
+            };
+            let text = job.rope.to_string();
+            if job.compile {
+                let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
+                publish_pending(
+                    &pending,
+                    PendingCompile {
+                        generation,
+                        source: text.clone(),
+                        assets: job.assets.clone(),
+                    },
+                );
+                launch_compile(CompileLaunch {
+                    generation,
+                    source: text.clone(),
+                    assets: job.assets.clone(),
+                    draft_id: job.draft_id.clone(),
+                    version: job.version,
+                    backend: Arc::clone(&backend),
+                    latest: Arc::clone(&latest),
+                    pending: Arc::clone(&pending),
+                    bus: bus.clone(),
+                    delay: Duration::ZERO,
+                });
+            }
+            if let Ok(mut lsp) = lsp.lock()
+                && let Some(client) = lsp.as_mut()
+            {
+                let _ = client.sync_document(&text, job.version);
+            }
+            if job.follow
+                && let Some((page, highlight)) =
+                    typheme_preview::PreviewState::caret_target(&job.regions, job.caret)
+                && (page != job.page || Some(highlight) != job.highlight)
+            {
+                bus.push(Note::Follow {
+                    caret: job.caret,
+                    page,
+                    highlight,
+                });
+            }
+            let items = typheme_editor::completions(&text, job.caret);
+            bus.push(Note::Completions {
+                version: job.version,
+                items,
+            });
+            if job.spell {
+                let draft_id = job.draft_id.clone();
+                let version = job.version;
+                let spell_text = text.clone();
+                let spell_bus = bus.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(280));
+                    let issues = typheme_editor::spellcheck(&spell_text).1;
+                    spell_bus.push(Note::Spell {
+                        draft_id,
+                        version,
+                        issues,
+                    });
+                });
+            }
+            if job.autosave {
+                if let Ok(mut versions) = save_versions.lock() {
+                    versions.insert(job.draft_id.clone(), job.version);
+                }
+                let version = job.version;
+                let draft_id = job.draft_id.clone();
+                let versions = Arc::clone(&save_versions);
+                let save_bus = bus.clone();
+                let save_text = text.clone();
+                let save_assets = job.assets.clone();
+                let save_path = job.path.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let current = save_versions_current(&versions, &draft_id, version);
+                    if !current {
+                        return;
+                    }
+                    if let Some(path) = save_path {
+                        let result = SavePayload {
+                            path,
+                            text: save_text,
+                            assets: save_assets,
+                        }
+                        .write()
+                        .map_err(|error| error.to_string());
+                        save_bus.push(Note::Autosaved { result, version });
+                    } else {
+                        let result = DraftPayload {
+                            id: draft_id,
+                            path: None,
+                            text: save_text,
+                            assets: save_assets,
+                        }
+                        .write()
+                        .map(|_| PathBuf::new())
+                        .map_err(|error| error.to_string());
+                        save_bus.push(Note::Autosaved { result, version });
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn save_versions_current(
+    versions: &Mutex<HashMap<String, u64>>,
+    draft_id: &str,
+    version: u64,
+) -> bool {
+    autosave_version_is_current(
+        versions
+            .lock()
+            .ok()
+            .and_then(|latest| latest.get(draft_id).copied()),
+        version,
+    )
+}
+
+struct CompileLaunch {
+    generation: u64,
+    source: String,
+    assets: Vec<typheme_typst::AssetFile>,
+    draft_id: String,
+    version: u64,
+    backend: Arc<Mutex<ProductionBackend>>,
+    latest: Arc<AtomicU64>,
+    pending: Arc<Mutex<Option<PendingCompile>>>,
+    bus: Bus,
+    delay: Duration,
+}
+
+fn publish_pending(slot: &Mutex<Option<PendingCompile>>, compile: PendingCompile) {
+    if let Ok(mut guard) = slot.lock() {
+        let replace = match guard.as_ref() {
+            Some(current) => current.generation <= compile.generation,
+            None => true,
+        };
+        if replace {
+            *guard = Some(compile);
+        }
+    }
+}
+
+/// Bytes a live compile writes. The newest buffer replaces an in-flight
+/// snapshot, so the sidecar cannot stay on `Hello\n#p` after `#pagebreak()`.
+fn newest_compile_source<'a>(snapshot: &'a str, newest: &'a str) -> &'a str {
+    if newest.is_empty() { snapshot } else { newest }
+}
+
+fn launch_compile(job: CompileLaunch) {
+    let CompileLaunch {
+        generation,
+        source,
+        assets,
+        draft_id,
+        version,
+        backend,
+        latest,
+        pending,
+        bus,
+        delay,
+    } = job;
+    std::thread::spawn(move || {
+        let index = StructureIndex::parse(&source);
+        bus.push(Note::Structure {
+            draft_id,
+            version,
+            index,
+        });
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let partial_bus = bus.clone();
+        let outcome = backend
+            .lock()
+            .map_err(|_| "Typst backend lock was poisoned".to_owned())
+            .and_then(|mut guard| {
+                let ready = pending
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .unwrap_or_else(|| PendingCompile {
+                        generation,
+                        source: source.clone(),
+                        assets,
+                    });
+                if latest.load(Ordering::Acquire) != ready.generation {
+                    return Ok(None);
+                }
+                let text = newest_compile_source(&source, &ready.source).to_owned();
+                let generation = ready.generation;
+                let latest_for_compile = Arc::clone(&latest);
+                guard
+                    .compile_preview_progressive(
+                        CompileReq {
+                            source: text,
+                            generation,
+                            assets: ready.assets,
+                        },
+                        |partial| {
+                            if latest.load(Ordering::Acquire) == generation {
+                                partial_bus.push(Note::Compiled(Ok(partial)));
+                            }
+                        },
+                        move || latest_for_compile.load(Ordering::Acquire) == generation,
+                    )
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            });
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(event)) => {
+                if latest.load(Ordering::Acquire) == event.generation {
+                    bus.push(Note::Compiled(Ok(event)));
+                }
+            }
+            Err(error) => {
+                let superseded = error.contains("compile superseded");
+                if !superseded && latest.load(Ordering::Acquire) == generation {
+                    bus.push(Note::Compiled(Err(error)));
+                }
+            }
+        }
+    });
 }
 
 fn command_char(event: &KeyEvent) -> Option<char> {
@@ -2186,6 +2653,23 @@ fn pasting_an_image_inserts_it_into_the_rope() {
         .find(|asset| asset.path.contains("pasted-"))
         .expect("pasted asset");
     assert_eq!(asset.bytes, png_bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn compile_source_does_not_stop_at_a_partial_hash() {
+    let partial = "Hello\n#p";
+    let full = "Hello\n#pagebreak()\nWorld";
+    let source = newest_compile_source(partial, full);
+    assert_eq!(source, full);
+    assert!(
+        source.contains("#pagebreak()") && source.contains("World"),
+        "compile source stopped at a partial #p: {source:?}"
+    );
+    assert!(
+        !source.ends_with("#p"),
+        "compile source stopped at a partial #p: {source:?}"
+    );
 }
 
 #[cfg(test)]

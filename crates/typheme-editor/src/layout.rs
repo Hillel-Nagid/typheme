@@ -14,6 +14,9 @@ pub struct LayoutEngine {
     pub(crate) view: ViewCache,
     pub(crate) font_family: String,
     pub(crate) line_height_ratio: f32,
+    /// Math (or another open construct) that started on an earlier line.
+    /// Set for the duration of one `layout_rows` call.
+    pub(crate) syntax_carry: Carry,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +117,7 @@ impl LayoutEngine {
             view: ViewCache::new(),
             font_family: "Segoe UI".into(),
             line_height_ratio: 1.45,
+            syntax_carry: Carry::None,
         }
     }
 
@@ -151,8 +155,10 @@ impl LayoutEngine {
         let mut top = 0.0f32;
         for (source_line, line) in parts.iter().copied().enumerate() {
             let (isolated, next) = isolate_line(line, carry);
+            self.syntax_carry = carry;
             carry = next;
             let rows = self.layout_rows(isolated.as_ref(), width, font_size, char_base, true, None);
+            self.syntax_carry = Carry::None;
             if rows.is_empty() {
                 lines.push(ShapedLine {
                     source_line,
@@ -409,7 +415,7 @@ impl LayoutEngine {
                 self.buffer
                     .set_text(text, &default_attrs, Shaping::Advanced, None);
             } else {
-                let spans = syntax_spans(text, &default_attrs);
+                let spans = syntax_spans(text, &default_attrs, self.syntax_carry);
                 self.buffer
                     .set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
             }
@@ -468,28 +474,121 @@ enum SyntaxKind {
     Code,
     Comment,
     Link,
+    Heading,
+    Keyword,
+}
+
+/// Color an already-open math region through the closing `$`.
+fn paint_open_math(text: &str, kinds: &mut [SyntaxKind]) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let end = (i + 2).min(bytes.len());
+            for slot in &mut kinds[i..end] {
+                *slot = SyntaxKind::Math;
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            kinds[i] = SyntaxKind::Math;
+            return i + 1;
+        }
+        let len = match bytes[i] {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            _ => 4,
+        };
+        let end = (i + len).min(bytes.len());
+        for slot in &mut kinds[i..end] {
+            *slot = SyntaxKind::Math;
+        }
+        i = end;
+    }
+    text.len()
+}
+
+const MATH_KEYWORDS: &[&str] = &[
+    "arrow", "attach", "binom", "bold", "cal", "cases", "frac", "integral", "limits", "lr", "mat",
+    "op", "product", "root", "scripts", "sqrt", "sum", "upright", "vec",
+];
+
+fn mark_math_keywords(text: &str, kinds: &mut [SyntaxKind]) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if MATH_KEYWORDS.contains(&word)
+                && kinds[start..i].iter().all(|kind| *kind == SyntaxKind::Math)
+            {
+                for slot in &mut kinds[start..i] {
+                    *slot = SyntaxKind::Keyword;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn mark_headings(text: &str, kinds: &mut [SyntaxKind]) {
+    let mut line_start = true;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if line_start && b == b'=' && kinds[i] == SyntaxKind::Plain {
+            while i < bytes.len() && bytes[i] == b'=' && kinds[i] == SyntaxKind::Plain {
+                kinds[i] = SyntaxKind::Heading;
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b' ' && kinds[i] == SyntaxKind::Plain {
+                kinds[i] = SyntaxKind::Heading;
+            }
+            line_start = false;
+            continue;
+        }
+        line_start = b == b'\n';
+        i += 1;
+    }
 }
 
 fn syntax_spans<'a>(
     text: &'a str,
     default_attrs: &Attrs<'static>,
+    incoming: Carry,
 ) -> Vec<(&'a str, Attrs<'static>)> {
     if text.is_empty() {
         return Vec::new();
     }
     let mut kinds = vec![SyntaxKind::Plain; text.len()];
-    for span in typst_isolate::ltr_spans(text) {
-        let kind = match span.kind {
-            IsolateKind::Math => SyntaxKind::Math,
-            IsolateKind::Raw => SyntaxKind::Raw,
-            IsolateKind::Comment => SyntaxKind::Comment,
-            IsolateKind::Url | IsolateKind::Label | IsolateKind::Ref => SyntaxKind::Link,
-            IsolateKind::Hash => SyntaxKind::Code,
-        };
-        for slot in &mut kinds[span.range] {
-            *slot = kind;
+    let mut body_start = 0usize;
+    if incoming == Carry::Math {
+        body_start = paint_open_math(text, &mut kinds);
+    }
+    if body_start < text.len() {
+        for span in typst_isolate::ltr_spans(&text[body_start..]) {
+            let kind = match span.kind {
+                IsolateKind::Math => SyntaxKind::Math,
+                IsolateKind::Raw => SyntaxKind::Raw,
+                IsolateKind::Comment => SyntaxKind::Comment,
+                IsolateKind::Url | IsolateKind::Label | IsolateKind::Ref => SyntaxKind::Link,
+                IsolateKind::Hash => SyntaxKind::Code,
+            };
+            for slot in span.range {
+                kinds[body_start + slot] = kind;
+            }
         }
     }
+    mark_math_keywords(text, &mut kinds);
+    mark_headings(text, &mut kinds);
 
     let attrs_for = |kind| {
         default_attrs.clone().color(match kind {
@@ -499,6 +598,8 @@ fn syntax_spans<'a>(
             SyntaxKind::Code => Color::rgb(30, 132, 138),
             SyntaxKind::Comment => Color::rgb(116, 126, 132),
             SyntaxKind::Link => Color::rgb(53, 115, 184),
+            SyntaxKind::Heading => Color::rgb(176, 96, 48),
+            SyntaxKind::Keyword => Color::rgb(30, 132, 138),
         })
     };
 
@@ -1283,12 +1384,43 @@ mod tests {
         let attrs = Attrs::new()
             .family(Family::Monospace)
             .color(Color::rgb(20, 20, 20));
-        let spans = syntax_spans(text, &attrs);
+        let spans = syntax_spans(text, &attrs, Carry::None);
         let colors: std::collections::HashSet<_> = spans
             .iter()
             .filter_map(|(_, attrs)| attrs.color_opt)
             .collect();
         assert!(colors.len() >= 4, "syntax palette collapsed: {spans:?}");
+    }
+
+    #[test]
+    fn pagebreak_and_multiline_cases_are_syntax_colored() {
+        let attrs = Attrs::new()
+            .family(Family::Monospace)
+            .color(Color::rgb(20, 20, 20));
+        let code = Color::rgb(30, 132, 138);
+        let page = syntax_spans("#pagebreak()", &attrs, Carry::None);
+        assert!(
+            page.iter()
+                .any(|(text, attrs)| text.contains("pagebreak") && attrs.color_opt == Some(code)),
+            "pagebreak should be code-colored, got {page:?}"
+        );
+        let cases = syntax_spans("cases(", &attrs, Carry::Math);
+        assert!(
+            cases.iter().any(|(text, attrs)| {
+                text.contains("cases")
+                    && attrs
+                        .color_opt
+                        .is_some_and(|color| color != Color::rgb(20, 20, 20))
+            }),
+            "cases inside continued math should be colored, got {cases:?}"
+        );
+        let prose = syntax_spans("cases(", &attrs, Carry::None);
+        assert!(
+            prose.iter().all(|(_, attrs)| {
+                attrs.color_opt == Some(Color::rgb(20, 20, 20)) || attrs.color_opt.is_none()
+            }),
+            "the word cases outside math stays body text, got {prose:?}"
+        );
     }
 
     #[test]
