@@ -23,7 +23,6 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomActual,
-    InsertSymbol,
     TypstDocs,
     About,
 }
@@ -66,7 +65,6 @@ fn catalog() -> Vec<(&'static str, Command)> {
         ("Zoom in", Command::ZoomIn),
         ("Zoom out", Command::ZoomOut),
         ("Actual size", Command::ZoomActual),
-        ("Insert symbol", Command::InsertSymbol),
         ("Typst docs", Command::TypstDocs),
         ("About Typheme", Command::About),
     ]

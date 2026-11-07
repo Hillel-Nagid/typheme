@@ -632,10 +632,6 @@ impl App {
             Command::ZoomIn => self.zoom_in(),
             Command::ZoomOut => self.zoom_out(),
             Command::ZoomActual => self.zoom_actual(),
-            Command::InsertSymbol => {
-                self.completions = typheme_editor::symbol_completions("");
-                self.completion_index = 0;
-            }
             Command::TypstDocs => {
                 let _ = tx.open_url("https://typst.app/docs/");
             }
@@ -889,11 +885,6 @@ impl App {
         }
         if !shift && !alt && ch == 'l' {
             self.toggle_drawer(Drawer::Labels);
-            return true;
-        }
-        if shift && !alt && ch == 'p' {
-            self.completions = typheme_editor::symbol_completions("");
-            self.completion_index = 0;
             return true;
         }
         if shift && !alt && ch == 'f' {
@@ -1172,12 +1163,9 @@ impl App {
         if self.completions.is_empty() {
             self.refresh_completions();
         }
-        if self.completions.is_empty() {
-            self.completions = typheme_editor::symbol_completions("");
-            self.completion_index = 0;
-            return;
+        if !self.completions.is_empty() {
+            self.accept_completion(self.completion_index, tx);
         }
-        self.accept_completion(self.completion_index, tx);
     }
 
     fn refresh_completions(&mut self) {
