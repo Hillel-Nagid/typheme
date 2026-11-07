@@ -1919,7 +1919,11 @@ fn find_open_seeds_the_selection_and_replace_uses_it() {
         .into_iter()
         .find(|element| element.focused)
         .and_then(|element| element.key);
-    assert_eq!(focused.as_deref(), Some("find-query"));
+    assert_eq!(
+        focused.as_deref(),
+        Some("input"),
+        "the find field should hold keyboard focus"
+    );
 
     runtime.update(|app, _| {
         let full = app.doc().session.buffer().as_text();

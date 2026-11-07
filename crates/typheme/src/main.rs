@@ -4,6 +4,7 @@
 //! glyph raster stay on ropey + cosmic-text, and the preview stays a Typst pixmap.
 
 mod app;
+mod chrome;
 mod document;
 mod lsp;
 mod prefs;

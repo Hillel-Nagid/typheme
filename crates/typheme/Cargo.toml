@@ -19,6 +19,7 @@ path = "src/main.rs"
 png.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune.workspace = true
+rune-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

@@ -3,14 +3,16 @@
 //! Menus, tabs, find, the BiDi editor surface, preview pages, and diagnostics.
 //! Preferences is a separate Rune window. The editor pixels come from cosmic-text.
 
-use rune::{Cursor, Phase, ScrollSpec, TextStyle, col, el, row, text, text_input};
+use rune::{Cursor, Phase, ScrollSpec, col, el, row, text};
+use rune_kit::{Kit, TextInput};
 
 use typheme_editor::list_diagnostics;
 use typheme_preview::FollowMode;
-use typheme_ui::tokens::FONT_SIZE_UI;
+use typheme_ui::tokens::Mode;
 use typheme_ui::{Command, Palette, first_command, matching_commands};
 
 use crate::app::{App, Drawer, MenuId};
+use crate::chrome::{ghost, quiet, shell_kit};
 use crate::prefs::ThemePreference;
 
 const SYMBOLS: &[(&str, &str)] = &[
@@ -28,47 +30,44 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("hebrew alef", "א"),
 ];
 
-fn ui() -> TextStyle {
-    TextStyle::new(FONT_SIZE_UI, 480.0)
-}
-
 pub fn view(app: &App, _: &mut rune::Cx<App>) -> rune::El {
     let p = app.palette();
-    let mut shell = col().w_full().h_full().fill(p.desk);
+    let kit = shell_kit(app.mode == Mode::Dark, &p);
+    let mut shell = col().w_full().h_full().fill(kit.c.page);
     if !app.focus_mode {
-        shell = shell.child(menu_bar(app, p));
-        shell = shell.child(tab_strip(app, p));
+        shell = shell.child(menu_bar(app, &kit));
+        shell = shell.child(tab_strip(app, &kit));
     }
     if app.doc().find.open {
-        shell = shell.child(find_bar(app, p));
+        shell = shell.child(find_bar(app, &kit));
     }
     if app.symbol_picker {
-        shell = shell.child(symbol_bar(app, p));
+        shell = shell.child(symbol_bar(app, &kit));
     }
     if app.command_palette {
-        shell = shell.child(command_bar(app, p));
+        shell = shell.child(command_bar(app, &kit));
     }
     if app.about {
-        shell = shell.child(about_bar(p));
+        shell = shell.child(about_bar(&kit));
     }
-    shell = shell.child(workspace(app, p).grow(1.0).min_h(0.0).w_full());
+    shell = shell.child(workspace(app, &kit, p).grow(1.0).min_h(0.0).w_full());
     if !app.focus_mode {
-        shell = shell.child(status_line(app, p));
+        shell = shell.child(status_line(app, &kit));
     }
     if app.menu.is_some() {
-        shell = shell.child(menu_layer(app, p));
+        shell = shell.child(menu_layer(app, &kit));
     }
     shell
 }
 
-fn workspace(app: &App, p: Palette) -> rune::El {
+fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
     let mut body = row()
         .w_full()
         .h_full()
         .min_h(0.0)
         .on_layout(|app: &mut App, rect| app.note_width(rect[2]));
     if let Some(drawer) = app.drawer {
-        body = body.child(structure_drawer(app, drawer, p));
+        body = body.child(structure_drawer(app, drawer, kit));
         body = body.child(
             el().w(6.0)
                 .h_full()
@@ -80,7 +79,7 @@ fn workspace(app: &App, p: Palette) -> rune::El {
         );
     }
     body = body.child(
-        editor_pane(app, p)
+        editor_pane(app, kit, p)
             .grow(app.split)
             .min_w(0.0)
             .min_h(0.0)
@@ -97,7 +96,7 @@ fn workspace(app: &App, p: Palette) -> rune::El {
                 }),
         );
         body = body.child(
-            preview_pane(app, p)
+            preview_pane(app, kit, p)
                 .grow(1.0 - app.split)
                 .min_w(0.0)
                 .min_h(0.0)
@@ -108,15 +107,16 @@ fn workspace(app: &App, p: Palette) -> rune::El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .padding(16.0)
+        .gap(10.0)
         .child(body.grow(1.0).min_h(0.0));
     if app.diagnostics_open && !app.focus_mode {
-        column = column.child(diagnostics(app, p));
+        column = column.child(diagnostics(app, kit));
     }
     column
 }
 
-fn editor_pane(app: &App, p: Palette) -> rune::El {
+fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
     let height = app
         .editor
         .content_height()
@@ -124,44 +124,48 @@ fn editor_pane(app: &App, p: Palette) -> rune::El {
         .max(1.0);
     let paper_h = app.editor.viewport_size().1.max(1.0);
     let editor = EditorHandle::editor(app);
-    col()
-        .fill(p.paper_editor)
-        .radius(2.0)
-        .padding(28.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("editor-scroll")
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .on_scroll_offset(move |pos| {
-                    editor.set_viewport(pos.offset[1], pos.viewport[0], pos.viewport[1]);
-                })
-                .on_layout(|app: &mut App, rect| {
-                    app.editor
-                        .set_viewport(app.editor.scroll_y(), rect[2], rect[3]);
-                })
-                .child(
-                    el().h(height).w_full().child(
-                        el().key("editor-paper")
-                            .sticky_top(0.0)
-                            .h(paper_h)
-                            .w_full()
-                            .fill(p.paper_editor)
-                            .pixels(app.editor.pixels())
-                            .cursor(Cursor::Text)
-                            .focusable(true)
-                            .focus_selected(true)
-                            .ime_cursor()
-                            .on_key(|app: &mut App, event, tx| app.editor_keys(event, tx))
-                            .on_drag(|app: &mut App, drag, tx| app.editor_drag(drag, tx)),
+    kit.elevate(
+        col()
+            .fill(p.paper_editor)
+            .radius(kit.radius.md)
+            .border(1.0, kit.c.border_muted)
+            .padding(28.0)
+            .min_h(0.0)
+            .child(
+                col()
+                    .key("editor-scroll")
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .on_scroll_offset(move |pos| {
+                        editor.set_viewport(pos.offset[1], pos.viewport[0], pos.viewport[1]);
+                    })
+                    .on_layout(|app: &mut App, rect| {
+                        app.editor
+                            .set_viewport(app.editor.scroll_y(), rect[2], rect[3]);
+                    })
+                    .child(
+                        el().h(height).w_full().child(
+                            el().key("editor-paper")
+                                .sticky_top(0.0)
+                                .h(paper_h)
+                                .w_full()
+                                .fill(p.paper_editor)
+                                .pixels(app.editor.pixels())
+                                .cursor(Cursor::Text)
+                                .focusable(true)
+                                .focus_selected(true)
+                                .ime_cursor()
+                                .on_key(|app: &mut App, event, tx| app.editor_keys(event, tx))
+                                .on_drag(|app: &mut App, drag, tx| app.editor_drag(drag, tx)),
+                        ),
                     ),
-                ),
-        )
+            ),
+        &kit.elevation.raised,
+    )
 }
 
 /// Holds the editor handle the scroll callback needs.
@@ -172,7 +176,7 @@ impl EditorHandle {
     }
 }
 
-fn preview_pane(app: &App, p: Palette) -> rune::El {
+fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
     let frozen = app.doc().preview.mode.is_frozen();
     let preview = std::rc::Rc::clone(&app.preview);
     let (content_w, content_h) = app.preview.borrow().content_size();
@@ -181,8 +185,8 @@ fn preview_pane(app: &App, p: Palette) -> rune::El {
     if app.pages.is_empty() {
         pages = pages.child(
             text("Compiling preview…")
-                .font(ui())
-                .color(p.text_mute)
+                .font(kit.ty.ui)
+                .color(kit.c.text_faint)
                 .absolute(16.0, 16.0),
         );
     }
@@ -232,22 +236,23 @@ fn preview_pane(app: &App, p: Palette) -> rune::El {
     col()
         .min_h(0.0)
         .gap(8.0)
-        .child(preview_header(app, p))
+        .child(preview_header(app, kit, p))
         .child(
             col()
                 .fill(p.paper_preview)
-                .radius(2.0)
+                .radius(kit.radius.md)
+                .border(1.0, kit.c.border_muted)
                 .grow(1.0)
                 .min_h(0.0)
                 .child(scroller),
         )
 }
 
-fn preview_header(app: &App, p: Palette) -> rune::El {
+fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
     let follow = app.doc().preview.mode;
-    let (label, fill, ink) = match follow {
-        FollowMode::Live => ("Live", p.accent, p.accent_on),
-        FollowMode::Frozen => ("Frozen", p.frozen_bg, p.frozen),
+    let label = match follow {
+        FollowMode::Live => "Live",
+        FollowMode::Frozen => "Frozen",
     };
     let page = format!(
         "{} / {}",
@@ -261,69 +266,64 @@ fn preview_header(app: &App, p: Palette) -> rune::El {
     } else {
         format!("{zoom}%")
     };
+    let follow_button = if frozen_nav {
+        quiet(label)
+    } else {
+        ghost(label)
+    };
     row()
-        .h(30.0)
+        .h(28.0)
         .center_y()
-        .gap(8.0)
-        .child(chip(label, fill, ink).on_press(|app: &mut App| app.toggle_frozen()))
+        .gap(6.0)
+        .child(
+            follow_button
+                .on_press(|app: &mut App| app.toggle_frozen())
+                .build(kit),
+        )
         .child(el().grow(1.0))
         .child(
-            chip("−", p.desk_elevated, p.text_primary).on_press_tx(|app: &mut App, tx| {
-                app.run_command(Command::ZoomOut, tx);
-            }),
+            ghost("−")
+                .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomOut, tx))
+                .build(kit),
         )
         .child(
-            chip(&zoom_label, p.desk_elevated, p.text_primary).on_press_tx(|app: &mut App, tx| {
-                app.run_command(Command::ZoomFit, tx);
-            }),
+            ghost(zoom_label)
+                .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomFit, tx))
+                .build(kit),
         )
         .child(
-            chip("+", p.desk_elevated, p.text_primary).on_press_tx(|app: &mut App, tx| {
-                app.run_command(Command::ZoomIn, tx);
-            }),
+            ghost("+")
+                .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomIn, tx))
+                .build(kit),
         )
         .child(
-            chip(
-                "‹",
-                p.desk_elevated,
-                if frozen_nav {
-                    p.text_faint
-                } else {
-                    p.text_primary
-                },
-            )
-            .on_press_tx(|app: &mut App, tx| {
-                if !app.doc().preview.mode.is_frozen() {
-                    app.prev_page(tx);
-                }
-            }),
+            ghost("‹")
+                .on_press_tx(|app: &mut App, tx| {
+                    if !app.doc().preview.mode.is_frozen() {
+                        app.prev_page(tx);
+                    }
+                })
+                .build(kit),
         )
-        .child(text(page).font(ui()).color(p.text_secondary))
+        .child(text(page).font(kit.ty.small).color(kit.c.text_muted))
         .child(
-            chip(
-                "›",
-                p.desk_elevated,
-                if frozen_nav {
-                    p.text_faint
-                } else {
-                    p.text_primary
-                },
-            )
-            .on_press_tx(|app: &mut App, tx| {
-                if !app.doc().preview.mode.is_frozen() {
-                    app.next_page(tx);
-                }
-            }),
+            ghost("›")
+                .on_press_tx(|app: &mut App, tx| {
+                    if !app.doc().preview.mode.is_frozen() {
+                        app.next_page(tx);
+                    }
+                })
+                .build(kit),
         )
 }
 
-fn menu_bar(app: &App, p: Palette) -> rune::El {
+fn menu_bar(app: &App, kit: &Kit) -> rune::El {
     let mut bar = row()
-        .h(32.0)
+        .h(36.0)
         .center_y()
-        .padding(4.0)
-        .gap(4.0)
-        .fill(p.desk_elevated);
+        .px(8.0)
+        .gap(2.0)
+        .fill(kit.c.layer_01);
     for (id, label) in [
         (MenuId::File, "File"),
         (MenuId::Edit, "Edit"),
@@ -333,54 +333,62 @@ fn menu_bar(app: &App, p: Palette) -> rune::El {
     ] {
         let open = app.menu == Some(id);
         bar = bar.child(
-            text(label)
-                .font(ui())
-                .color(if open { p.accent } else { p.text_primary })
-                .padding(6.0)
+            ghost(label)
+                .expanded(menu_is_open(app, id))
                 .on_press(move |app: &mut App| {
-                    app.menu = if app.menu == Some(id) { None } else { Some(id) };
-                }),
+                    app.menu = if open { None } else { Some(id) };
+                })
+                .build(kit),
         );
     }
     bar
 }
 
-fn tab_strip(app: &App, p: Palette) -> rune::El {
+fn menu_is_open(app: &App, id: MenuId) -> bool {
+    match app.menu {
+        Some(MenuId::Recent) => id == MenuId::File,
+        Some(MenuId::Zoom) => id == MenuId::View,
+        Some(open) => open == id,
+        None => false,
+    }
+}
+
+fn tab_strip(app: &App, kit: &Kit) -> rune::El {
     let mut tabs = row()
-        .h(32.0)
+        .h(36.0)
         .center_y()
-        .padding(4.0)
-        .gap(2.0)
-        .fill(p.desk_elevated);
+        .px(8.0)
+        .gap(4.0)
+        .fill(kit.c.layer_01);
     for (index, document) in app.documents.iter().enumerate() {
         let active = index == app.active;
         let title = document.title();
+        let mut tab = row()
+            .center_y()
+            .gap(2.0)
+            .px(4.0)
+            .h(28.0)
+            .radius(kit.radius.sm);
+        if active {
+            tab = tab.fill(kit.c.bg_base);
+        }
         tabs = tabs.child(
-            row()
-                .center_y()
-                .gap(4.0)
-                .padding(4.0)
-                .fill(if active {
-                    p.paper_editor
-                } else {
-                    p.desk_elevated
-                })
-                .child(
-                    text(title)
-                        .font(ui())
-                        .color(if active {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        })
-                        .on_press(move |app: &mut App| app.select_tab(index)),
-                )
-                .child(
-                    text("×")
-                        .font(ui())
-                        .color(p.text_mute)
-                        .on_press(move |app: &mut App| app.close_tab(index)),
-                ),
+            tab.child(
+                text(title)
+                    .font(kit.ty.ui)
+                    .color(if active {
+                        kit.c.text_base
+                    } else {
+                        kit.c.text_muted
+                    })
+                    .px(6.0)
+                    .on_press(move |app: &mut App| app.select_tab(index)),
+            )
+            .child(
+                ghost("×")
+                    .on_press(move |app: &mut App| app.close_tab(index))
+                    .build(kit),
+            ),
         );
     }
     tabs
@@ -396,7 +404,7 @@ fn find_bar_key(app: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     }
 }
 
-fn find_bar(app: &App, p: Palette) -> rune::El {
+fn find_bar(app: &App, kit: &Kit) -> rune::El {
     let matches = app.doc().find.matches.len();
     let count = if matches == 0 {
         "No matches".to_owned()
@@ -409,61 +417,74 @@ fn find_bar(app: &App, p: Palette) -> rune::El {
         "aa"
     };
     row()
-        .fill(p.desk_elevated)
-        .center_y()
-        .gap(8.0)
-        .padding(6.0)
-        .child(
-            text_input(&app.find_query, ui())
-                .key("find-query")
-                .single_line()
-                .w(180.0)
-                .on_edit(|app: &mut App| &mut app.find_query)
-                .on_input_key(find_bar_key)
-                .on_input_change(|app: &mut App, tx| app.find_changed(tx))
-                .on_submit(|app: &mut App, tx| app.find_step(true, tx)),
-        )
-        .child(text(count).font(ui()).color(p.text_secondary))
-        .child(
-            chip(case_label, p.desk, p.text_primary)
-                .on_press_tx(|app: &mut App, tx| app.toggle_find_case(tx)),
-        )
-        .child(
-            chip("Prev", p.desk, p.text_primary)
-                .on_press_tx(|app: &mut App, tx| app.find_step(false, tx)),
-        )
-        .child(
-            chip("Next", p.desk, p.text_primary)
-                .on_press_tx(|app: &mut App, tx| app.find_step(true, tx)),
-        )
-        .child(
-            text_input(&app.find_replace, ui())
-                .single_line()
-                .w(140.0)
-                .on_edit(|app: &mut App| &mut app.find_replace)
-                .on_input_key(find_bar_key)
-                .on_input_change(|app: &mut App, _| app.replace_changed())
-                .on_submit(|app: &mut App, tx| app.replace_current(tx)),
-        )
-        .child(
-            chip("Replace", p.desk, p.text_primary)
-                .on_press_tx(|app: &mut App, tx| app.replace_current(tx)),
-        )
-        .child(chip("×", p.desk, p.text_mute).on_press(|app: &mut App| app.close_find()))
-}
-
-fn symbol_bar(app: &App, p: Palette) -> rune::El {
-    let query = app.symbol_query.text.to_lowercase();
-    let mut bar = row()
-        .fill(p.desk_elevated)
+        .fill(kit.c.layer_01)
         .center_y()
         .gap(6.0)
-        .padding(6.0)
+        .px(10.0)
+        .py(6.0)
         .child(
-            text_input(&app.symbol_query, ui())
-                .single_line()
-                .w(160.0)
-                .on_edit(|app: &mut App| &mut app.symbol_query),
+            TextInput::new(&app.find_query)
+                .placeholder("Find")
+                .width(Some(180.0))
+                .on_edit(|app: &mut App| &mut app.find_query)
+                .on_key(find_bar_key)
+                .on_change(|app: &mut App, tx| app.find_changed(tx))
+                .on_submit(|app: &mut App, tx| app.find_step(true, tx))
+                .build(kit)
+                .key("find-query"),
+        )
+        .child(text(count).font(kit.ty.small).color(kit.c.text_muted))
+        .child(
+            ghost(case_label)
+                .on_press_tx(|app: &mut App, tx| app.toggle_find_case(tx))
+                .build(kit),
+        )
+        .child(
+            ghost("Prev")
+                .on_press_tx(|app: &mut App, tx| app.find_step(false, tx))
+                .build(kit),
+        )
+        .child(
+            ghost("Next")
+                .on_press_tx(|app: &mut App, tx| app.find_step(true, tx))
+                .build(kit),
+        )
+        .child(
+            TextInput::new(&app.find_replace)
+                .placeholder("Replace")
+                .width(Some(140.0))
+                .on_edit(|app: &mut App| &mut app.find_replace)
+                .on_key(find_bar_key)
+                .on_change(|app: &mut App, _| app.replace_changed())
+                .on_submit(|app: &mut App, tx| app.replace_current(tx))
+                .build(kit),
+        )
+        .child(
+            quiet("Replace")
+                .on_press_tx(|app: &mut App, tx| app.replace_current(tx))
+                .build(kit),
+        )
+        .child(
+            ghost("×")
+                .on_press(|app: &mut App| app.close_find())
+                .build(kit),
+        )
+}
+
+fn symbol_bar(app: &App, kit: &Kit) -> rune::El {
+    let query = app.symbol_query.text.to_lowercase();
+    let mut bar = row()
+        .fill(kit.c.layer_01)
+        .center_y()
+        .gap(6.0)
+        .px(10.0)
+        .py(6.0)
+        .child(
+            TextInput::new(&app.symbol_query)
+                .placeholder("Symbol")
+                .width(Some(160.0))
+                .on_edit(|app: &mut App| &mut app.symbol_query)
+                .build(kit),
         );
     for (name, symbol) in SYMBOLS
         .iter()
@@ -475,70 +496,85 @@ fn symbol_bar(app: &App, p: Palette) -> rune::El {
         let label = format!("{symbol} {name}");
         let symbol = (*symbol).to_owned();
         bar = bar.child(
-            chip(&label, p.desk, p.text_primary)
-                .on_press_tx(move |app: &mut App, tx| app.insert_symbol(&symbol, tx)),
+            ghost(label)
+                .on_press_tx(move |app: &mut App, tx| app.insert_symbol(&symbol, tx))
+                .build(kit),
         );
     }
     bar
 }
 
-fn command_bar(app: &App, p: Palette) -> rune::El {
+fn command_bar(app: &App, kit: &Kit) -> rune::El {
     let mut list = col().gap(2.0);
     for (label, command) in matching_commands(&app.command_query.text)
         .into_iter()
         .take(8)
     {
         list = list.child(
-            text(label)
-                .font(ui())
-                .color(p.text_primary)
-                .padding(4.0)
-                .on_press_tx(move |app: &mut App, tx| app.run_command(command, tx)),
+            kit.interactive(
+                text(label.to_owned())
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_base)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(kit.radius.sm),
+            )
+            .on_press_tx(move |app: &mut App, tx| app.run_command(command, tx)),
         );
     }
     col()
-        .fill(p.desk_elevated)
-        .padding(8.0)
-        .gap(6.0)
+        .fill(kit.c.layer_01)
+        .padding(10.0)
+        .gap(8.0)
         .child(
             row()
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text_input(&app.command_query, ui())
-                        .key("command-query")
-                        .single_line()
-                        .w(280.0)
+                    TextInput::new(&app.command_query)
+                        .placeholder("Command")
+                        .width(Some(280.0))
                         .on_edit(|app: &mut App| &mut app.command_query)
                         .on_submit(|app: &mut App, tx| {
                             if let Some(command) = first_command(&app.command_query.text) {
                                 app.run_command(command, tx);
                             }
-                        }),
+                        })
+                        .build(kit)
+                        .key("command-query"),
                 )
-                .child(chip("×", p.desk, p.text_mute).on_press(|app: &mut App| {
-                    app.command_palette = false;
-                    app.command_query.replace_text("");
-                })),
+                .child(
+                    ghost("×")
+                        .on_press(|app: &mut App| {
+                            app.command_palette = false;
+                            app.command_query.replace_text("");
+                        })
+                        .build(kit),
+                ),
         )
         .child(list)
 }
 
-fn about_bar(p: Palette) -> rune::El {
+fn about_bar(kit: &Kit) -> rune::El {
     row()
-        .fill(p.desk_elevated)
+        .fill(kit.c.layer_01)
         .center_y()
-        .padding(8.0)
+        .px(12.0)
+        .py(8.0)
         .child(
             text("Typheme — Typst writing environment")
-                .font(ui())
-                .color(p.text_primary),
+                .font(kit.ty.ui)
+                .color(kit.c.text_base),
         )
         .child(el().grow(1.0))
-        .child(chip("×", p.desk, p.text_mute).on_press(|app: &mut App| app.about = false))
+        .child(
+            ghost("×")
+                .on_press(|app: &mut App| app.about = false)
+                .build(kit),
+        )
 }
 
-fn status_line(app: &App, p: Palette) -> rune::El {
+fn status_line(app: &App, kit: &Kit) -> rune::El {
     let rows = diagnostic_rows(app);
     let errors = rows.iter().filter(|row| row.0).count();
     let warnings = rows.len() - errors;
@@ -548,43 +584,50 @@ fn status_line(app: &App, p: Palette) -> rune::El {
         format!("{errors} errors · {warnings} warnings")
     };
     let issue_color = if errors > 0 {
-        p.danger
+        kit.c.danger.fg
     } else if warnings > 0 {
-        p.warning
+        kit.c.warning.fg
     } else {
-        p.text_mute
+        kit.c.text_faint
     };
     row()
-        .h(32.0)
+        .h(28.0)
         .center_y()
-        .padding(8.0)
+        .px(12.0)
         .gap(12.0)
-        .fill(p.desk_elevated)
-        .child(text(app.status_line()).font(ui()).color(p.text_secondary))
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .child(
+            text(app.status_line())
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        )
         .child(el().grow(1.0))
         .child(
             text(issues)
-                .font(ui())
+                .font(kit.ty.small)
                 .color(issue_color)
                 .on_press(|app: &mut App| app.diagnostics_open = !app.diagnostics_open),
         )
-        .child(text("LF").font(ui()).color(p.text_mute))
+        .child(text("LF").font(kit.ty.small).color(kit.c.text_faint))
 }
 
-fn structure_drawer(app: &App, drawer: Drawer, p: Palette) -> rune::El {
+fn structure_drawer(app: &App, drawer: Drawer, kit: &Kit) -> rune::El {
     let title = match drawer {
         Drawer::Outline => "Outline",
         Drawer::Labels => "Labels",
     };
-    let mut list = col().gap(4.0).child(
+    let mut list = col().gap(6.0).child(
         row()
             .center_y()
-            .child(text(title).font(ui()).color(p.text_primary))
+            .child(text(title).font(kit.ty.ui_medium).color(kit.c.text_base))
             .child(el().grow(1.0))
             .child(
-                chip("×", p.desk, p.text_mute).on_press(move |app: &mut App| {
-                    app.drawer = None;
-                }),
+                ghost("×")
+                    .on_press(move |app: &mut App| {
+                        app.drawer = None;
+                    })
+                    .build(kit),
             ),
     );
     let entries: Vec<(String, usize)> = match drawer {
@@ -615,23 +658,29 @@ fn structure_drawer(app: &App, drawer: Drawer, p: Palette) -> rune::El {
     if entries.is_empty() {
         list = list.child(
             text(format!("No {} found", title.to_lowercase()))
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         );
     }
     for (label, offset) in entries {
         list = list.child(
-            text(label)
-                .font(ui())
-                .color(p.text_secondary)
-                .on_press_tx(move |app: &mut App, tx| app.jump_structure(offset, tx)),
+            kit.interactive(
+                text(label)
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(kit.radius.sm),
+            )
+            .on_press_tx(move |app: &mut App, tx| app.jump_structure(offset, tx)),
         );
     }
     col()
         .w(app.drawer_width)
         .h_full()
-        .fill(p.desk_elevated)
-        .padding(10.0)
+        .fill(kit.c.layer_01)
+        .radius(kit.radius.md)
+        .padding(12.0)
         .child(
             col()
                 .scroll(ScrollSpec {
@@ -643,7 +692,7 @@ fn structure_drawer(app: &App, drawer: Drawer, p: Palette) -> rune::El {
         )
 }
 
-fn diagnostics(app: &App, p: Palette) -> rune::El {
+fn diagnostics(app: &App, kit: &Kit) -> rune::El {
     let rows = diagnostic_rows(app);
     let query = app.diag_filter.text.to_lowercase();
     let mut list = col().gap(2.0);
@@ -658,46 +707,63 @@ fn diagnostics(app: &App, p: Palette) -> rune::El {
     let mut any = false;
     for (error, message, location, offset) in shown {
         any = true;
-        let color = if *error { p.danger } else { p.warning };
+        let color = if *error {
+            kit.c.danger.fg
+        } else {
+            kit.c.warning.fg
+        };
         let kind = if *error { "error" } else { "warning" };
         let line = format!("{kind}  {message}  {location}");
         let offset = *offset;
         list = list.child(
             text(line)
-                .font(ui())
+                .font(kit.ty.small)
                 .color(color)
                 .on_press_tx(move |app: &mut App, tx| app.jump_diagnostic(offset, tx)),
         );
     }
     if !any {
-        list = list.child(text("No diagnostics").font(ui()).color(p.text_mute));
+        list = list.child(
+            text("No diagnostics")
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
     }
     col()
         .h(app.diagnostics_height)
-        .fill(p.paper_editor)
-        .padding(8.0)
-        .gap(6.0)
+        .fill(kit.c.bg_base)
+        .radius(kit.radius.md)
+        .border(1.0, kit.c.border_muted)
+        .padding(10.0)
+        .gap(8.0)
         .child(
             el().h(6.0)
                 .w_full()
-                .fill(p.hairline)
+                .fill(kit.c.border_muted)
                 .cursor(Cursor::ResizeRow)
                 .on_drag(|app: &mut App, drag, _| app.drag_diagnostics(drag)),
         )
         .child(
             row()
                 .center_y()
-                .child(text("Diagnostics").font(ui()).color(p.accent))
+                .child(
+                    text("Diagnostics")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base),
+                )
                 .child(el().grow(1.0))
                 .child(
-                    chip("×", p.desk, p.text_mute)
-                        .on_press(|app: &mut App| app.diagnostics_open = false),
+                    ghost("×")
+                        .on_press(|app: &mut App| app.diagnostics_open = false)
+                        .build(kit),
                 ),
         )
         .child(
-            text_input(&app.diag_filter, ui())
-                .single_line()
-                .on_edit(|app: &mut App| &mut app.diag_filter),
+            TextInput::new(&app.diag_filter)
+                .placeholder("Filter diagnostics")
+                .width(None)
+                .on_edit(|app: &mut App| &mut app.diag_filter)
+                .build(kit),
         )
         .child(
             col()
@@ -710,19 +776,31 @@ fn diagnostics(app: &App, p: Palette) -> rune::El {
         )
 }
 
-fn menu_layer(app: &App, p: Palette) -> rune::El {
+fn menu_layer(app: &App, kit: &Kit) -> rune::El {
     let Some(menu) = app.menu else {
         return el();
     };
-    let mut items = col().fill(p.paper_editor).padding(6.0).gap(2.0).radius(2.0);
-    for (label, shortcut, command) in menu_items(app, menu) {
-        let row = row()
-            .w(220.0)
-            .center_y()
+    let mut items = kit.elevate(
+        col()
+            .fill(kit.c.bg_base)
             .padding(4.0)
-            .child(text(label).font(ui()).color(p.text_primary))
-            .child(el().grow(1.0))
-            .child(text(shortcut).font(ui()).color(p.text_mute));
+            .gap(1.0)
+            .radius(kit.radius.md)
+            .border(1.0, kit.c.border_muted),
+        &kit.elevation.floating,
+    );
+    for (label, shortcut, command) in menu_items(app, menu) {
+        let row = kit.interactive(
+            row()
+                .w(232.0)
+                .h(28.0)
+                .center_y()
+                .px(8.0)
+                .radius(kit.radius.sm)
+                .child(text(label).font(kit.ty.ui_compact).color(kit.c.text_base))
+                .child(el().grow(1.0))
+                .child(text(shortcut).font(kit.ty.small).color(kit.c.text_faint)),
+        );
         items = match command {
             MenuCommand::Run(command) => {
                 items.child(row.on_press_tx(move |app: &mut App, tx| app.run_command(command, tx)))
@@ -849,15 +927,6 @@ fn menu_items(app: &App, menu: MenuId) -> Vec<(String, &'static str, MenuCommand
             run("About Typheme", "", Command::About),
         ],
     }
-}
-
-fn chip(label: &str, fill: rune::Color, ink: rune::Color) -> rune::El {
-    text(label)
-        .font(ui())
-        .color(ink)
-        .padding(6.0)
-        .fill(fill)
-        .radius(8.0)
 }
 
 fn diagnostic_rows(app: &App) -> Vec<(bool, String, String, usize)> {

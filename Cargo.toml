@@ -18,6 +18,7 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "a9da7e3ebf5a8ab9bf19c3015032674b6e042df2", default-features = false, features = ["native-file-dialog", "accessibility", "embedded-fonts"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a9da7e3ebf5a8ab9bf19c3015032674b6e042df2" }
 ropey = "1.6"
 cosmic-text = "0.19"
 memchr = "2"

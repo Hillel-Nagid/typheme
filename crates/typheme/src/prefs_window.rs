@@ -8,13 +8,14 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{
-    AppHandle, Color, FileDialogOptions, Key, KeyEvent, TextEdit, TextStyle, Tx, WindowHandle, col,
-    el, row, text, text_input,
+    AppHandle, FileDialogOptions, Key, KeyEvent, TextEdit, TextStyle, Tx, WindowHandle, col, el,
+    row, text, text_input,
 };
-use typheme_ui::tokens::FONT_SIZE_UI;
+use rune_kit::{Kit, Switch, TextInput};
 use typheme_ui::{Mode, Palette};
 
 use crate::app::UpdateState;
+use crate::chrome::{ghost, primary, quiet, shell_kit};
 use crate::prefs::{EditorFont, Preferences, PrefsSection, ThemePreference};
 
 static LINK: OnceLock<PrefsLink> = OnceLock::new();
@@ -151,72 +152,78 @@ impl PrefsWindow {
 }
 
 pub fn prefs_view(window: &PrefsWindow, _: &mut rune::Cx<PrefsWindow>) -> rune::El {
-    let p = Palette::for_mode(window.mode);
+    let palette = Palette::for_mode(window.mode);
+    let kit = shell_kit(window.mode == Mode::Dark, &palette);
     let sections = ["Editor", "Preview", "Appearance", "Typst", "Files"];
-    let mut nav = col().w(160.0).gap(4.0);
+    let mut nav = col().w(168.0).gap(2.0);
     for (index, label) in sections.iter().enumerate() {
         let selected = PrefsSection::ALL.get(index).copied() == Some(window.section);
+        let button = if selected {
+            quiet(*label)
+        } else {
+            ghost(*label)
+        };
         nav = nav.child(
-            text(*label)
-                .font(ui())
-                .color(if selected {
-                    p.accent_on
-                } else {
-                    p.text_primary
-                })
-                .padding(8.0)
-                .fill(if selected { p.accent } else { p.desk })
+            button
+                .expanded(selected)
                 .on_press(move |window: &mut PrefsWindow| {
                     if let Some(section) = PrefsSection::ALL.get(index).copied() {
                         window.section = section;
                     }
-                }),
+                })
+                .build(&kit),
         );
     }
     let body = match window.section {
-        PrefsSection::Editor => editor_section(window, p),
-        PrefsSection::Preview => preview_section(p),
-        PrefsSection::Appearance => appearance_section(window, p),
-        PrefsSection::Typst => typst_section(window, p),
-        PrefsSection::Files => files_section(window, p),
+        PrefsSection::Editor => editor_section(window, &kit),
+        PrefsSection::Preview => preview_section(&kit),
+        PrefsSection::Appearance => appearance_section(window, &kit),
+        PrefsSection::Typst => typst_section(window, &kit),
+        PrefsSection::Files => files_section(window, &kit),
     };
     col()
         .w_full()
         .h_full()
-        .fill(p.paper_editor)
-        .padding(16.0)
-        .gap(12.0)
+        .fill(kit.c.page)
+        .padding(20.0)
+        .gap(16.0)
         .child(
             text("Preferences")
-                .font(TextStyle::new(16.0, 600.0))
-                .color(p.text_primary),
+                .font(TextStyle::new(18.0, 560.0).lh(24.0))
+                .color(kit.c.text_base),
         )
         .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(12.0)
-                .child(nav)
-                .child(body.grow(1.0).min_h(0.0)),
+            row().grow(1.0).min_h(0.0).gap(16.0).child(nav).child(
+                col()
+                    .fill(kit.c.bg_base)
+                    .radius(kit.radius.lg)
+                    .border(1.0, kit.c.border_muted)
+                    .padding(16.0)
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(body),
+            ),
         )
         .child(
             row()
                 .gap(8.0)
                 .child(el().grow(1.0))
                 .child(
-                    chip("Cancel", p.desk, p.text_secondary)
-                        .key("prefs-cancel")
-                        .on_press_tx(|window: &mut PrefsWindow, tx| window.cancel(tx)),
+                    ghost("Cancel")
+                        .on_press_tx(|window: &mut PrefsWindow, tx| window.cancel(tx))
+                        .build(&kit)
+                        .key("prefs-cancel"),
                 )
                 .child(
-                    chip("OK", p.accent, p.accent_on)
-                        .key("prefs-ok")
-                        .on_press_tx(|window: &mut PrefsWindow, tx| window.ok(tx)),
+                    primary("OK")
+                        .on_press_tx(|window: &mut PrefsWindow, tx| window.ok(tx))
+                        .build(&kit)
+                        .key("prefs-ok"),
                 ),
         )
 }
 
-fn editor_section(window: &PrefsWindow, p: Palette) -> rune::El {
+fn editor_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
     let fonts = ["Segoe UI", "Cascadia Mono", "Consolas", "System Mono"];
     let mut font_row = row().gap(6.0);
     for (index, label) in fonts.iter().enumerate() {
@@ -226,21 +233,15 @@ fn editor_section(window: &PrefsWindow, p: Palette) -> rune::El {
         } else {
             (*label).to_owned()
         };
+        let button = if selected { quiet(shown) } else { ghost(shown) };
         font_row = font_row.child(
-            chip(
-                &shown,
-                if selected { p.accent } else { p.desk },
-                if selected {
-                    p.accent_on
-                } else {
-                    p.text_primary
-                },
-            )
-            .on_press(move |window: &mut PrefsWindow| {
-                if let Some(font) = EditorFont::ALL.get(index).copied() {
-                    window.draft.editor_font = font;
-                }
-            }),
+            button
+                .on_press(move |window: &mut PrefsWindow| {
+                    if let Some(font) = EditorFont::ALL.get(index).copied() {
+                        window.draft.editor_font = font;
+                    }
+                })
+                .build(kit),
         );
     }
     let sample_size = window
@@ -250,12 +251,16 @@ fn editor_section(window: &PrefsWindow, p: Palette) -> rune::El {
         .unwrap_or(window.draft.editor_font_size)
         .clamp(10.0, 28.0);
     col()
-        .gap(10.0)
-        .child(text("Font family").font(ui()).color(p.text_secondary))
-        .child(font_row)
-        .child(text("Size").font(ui()).color(p.text_secondary))
+        .gap(12.0)
         .child(
-            text_input(&window.font_size, ui())
+            text("Font family")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        )
+        .child(font_row)
+        .child(text("Size").font(kit.ty.small).color(kit.c.text_muted))
+        .child(
+            text_input(&window.font_size, kit.ty.ui)
                 .key("prefs-font-size")
                 .single_line()
                 .w(80.0)
@@ -265,69 +270,72 @@ fn editor_section(window: &PrefsWindow, p: Palette) -> rune::El {
             text("שלום · Hello — sample line")
                 .key("prefs-sample")
                 .font(TextStyle::new(sample_size, 450.0))
-                .color(p.text_primary),
+                .color(kit.c.text_base),
         )
         .child(toggle(
+            kit,
             "prefs-word-wrap",
+            window.draft.word_wrap,
             if window.draft.word_wrap {
                 "Word wrap: On"
             } else {
                 "Word wrap: Off"
             },
-            p,
             |window: &mut PrefsWindow| window.draft.word_wrap = !window.draft.word_wrap,
         ))
         .child(toggle(
+            kit,
             "prefs-line-numbers",
+            window.draft.show_line_numbers,
             if window.draft.show_line_numbers {
                 "Show line numbers: On"
             } else {
                 "Show line numbers: Off"
             },
-            p,
             |window: &mut PrefsWindow| {
                 window.draft.show_line_numbers = !window.draft.show_line_numbers;
                 window.push(PrefsCommand::LineNumbers(window.draft.show_line_numbers));
             },
         ))
         .child(toggle(
+            kit,
             "prefs-spellcheck",
+            window.draft.spellcheck,
             if window.draft.spellcheck {
                 "Spellcheck: On"
             } else {
                 "Spellcheck: Off"
             },
-            p,
             |window: &mut PrefsWindow| window.draft.spellcheck = !window.draft.spellcheck,
         ))
         .child(
             text("Spell languages stay gated until spellcheck is on.")
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         )
 }
 
-fn preview_section(p: Palette) -> rune::El {
+fn preview_section(kit: &Kit) -> rune::El {
     col()
-        .gap(10.0)
+        .gap(8.0)
         .child(
             text("Default zoom: Fit width")
-                .font(ui())
-                .color(p.text_primary),
+                .font(kit.ty.ui)
+                .color(kit.c.text_base),
         )
         .child(
             text("Default mode: Live (Frozen stays on the preview header).")
-                .font(ui())
-                .color(p.text_secondary),
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
         )
         .child(
             text("Follow caret: on when Live")
-                .font(ui())
-                .color(p.text_secondary),
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
         )
 }
 
-fn appearance_section(window: &PrefsWindow, p: Palette) -> rune::El {
+fn appearance_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
     let themes = [
         (ThemePreference::System, "System"),
         (ThemePreference::Light, "Light"),
@@ -341,26 +349,20 @@ fn appearance_section(window: &PrefsWindow, p: Palette) -> rune::El {
         } else {
             label.to_owned()
         };
+        let button = if selected { quiet(shown) } else { ghost(shown) };
         row_el = row_el.child(
-            chip(
-                &shown,
-                if selected { p.accent } else { p.desk },
-                if selected {
-                    p.accent_on
-                } else {
-                    p.text_primary
-                },
-            )
-            .on_press(move |window: &mut PrefsWindow| window.draft.theme = theme),
+            button
+                .on_press(move |window: &mut PrefsWindow| window.draft.theme = theme)
+                .build(kit),
         );
     }
     col()
-        .gap(10.0)
-        .child(text("Theme").font(ui()).color(p.text_secondary))
+        .gap(8.0)
+        .child(text("Theme").font(kit.ty.small).color(kit.c.text_muted))
         .child(row_el)
 }
 
-fn typst_section(window: &PrefsWindow, p: Palette) -> rune::El {
+fn typst_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
     let update = match window.update {
         UpdateState::Idle => "Check for updates".to_owned(),
         UpdateState::Checking => "Checking…".to_owned(),
@@ -378,76 +380,81 @@ fn typst_section(window: &PrefsWindow, p: Palette) -> rune::El {
         .gap(10.0)
         .child(
             text(format!("Active toolchain: Typst {version} · LSP paired"))
-                .font(ui())
-                .color(p.text_primary),
+                .font(kit.ty.ui)
+                .color(kit.c.text_base),
         )
         .child(
             text("Typst executable override")
-                .font(ui())
-                .color(p.text_secondary),
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
         )
         .child(
-            text_input(&window.typst_path, ui())
-                .single_line()
-                .w(360.0)
-                .on_edit(|window: &mut PrefsWindow| &mut window.typst_path),
+            TextInput::new(&window.typst_path)
+                .placeholder("Path to typst")
+                .width(Some(360.0))
+                .on_edit(|window: &mut PrefsWindow| &mut window.typst_path)
+                .build(kit),
         )
         .child(
-            chip("Choose Typst…", p.desk, p.text_secondary)
-                .key("prefs-choose-typst")
-                .on_press_tx(|window: &mut PrefsWindow, tx| choose_typst(window, tx)),
+            ghost("Choose Typst…")
+                .on_press_tx(|window: &mut PrefsWindow, tx| choose_typst(window, tx))
+                .build(kit)
+                .key("prefs-choose-typst"),
         )
         .child(
-            chip(&update, p.desk, p.text_secondary)
-                .key("prefs-check-updates")
-                .on_press(|window: &mut PrefsWindow| window.push(PrefsCommand::CheckUpdates)),
+            ghost(update)
+                .on_press(|window: &mut PrefsWindow| window.push(PrefsCommand::CheckUpdates))
+                .build(kit)
+                .key("prefs-check-updates"),
         )
         .child(toggle(
+            kit,
             "prefs-install-updates",
+            window.draft.typst_install_updates,
             if window.draft.typst_install_updates {
                 "When updates exist, install and use: On"
             } else {
                 "When updates exist, install and use: Off"
             },
-            p,
             |window: &mut PrefsWindow| {
                 window.draft.typst_install_updates = !window.draft.typst_install_updates;
             },
         ))
         .child(
             text("Updates are opt-in. Typheme never silently upgrades Typst.")
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         )
 }
 
-fn files_section(window: &PrefsWindow, p: Palette) -> rune::El {
+fn files_section(window: &PrefsWindow, kit: &Kit) -> rune::El {
     col()
-        .gap(10.0)
+        .gap(8.0)
         .child(toggle(
+            kit,
             "prefs-autosave",
+            window.draft.autosave,
             if window.draft.autosave {
                 "Autosave: On"
             } else {
                 "Autosave: Off"
             },
-            p,
             |window: &mut PrefsWindow| window.draft.autosave = !window.draft.autosave,
         ))
         .child(
             text("Saves changes to files that already exist on disk.")
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         )
         .child(
             text("Untitled buffers are never autosaved.")
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         )
         .child(
             text("Recent files feed the OS jump list (12 by default).")
-                .font(ui())
-                .color(p.text_mute),
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
         )
 }
 
@@ -467,27 +474,18 @@ fn choose_typst(window: &mut PrefsWindow, tx: &mut Tx) {
 }
 
 fn toggle(
+    kit: &Kit,
     key: &'static str,
+    on: bool,
     label: &str,
-    p: Palette,
     toggle: impl Fn(&mut PrefsWindow) + 'static,
 ) -> rune::El {
-    chip(label, p.desk, p.text_secondary)
+    Switch::new(on)
+        .label(label)
+        .control_size(rune_kit::ControlSize::Mini)
+        .on_toggle(toggle)
+        .build(kit)
         .key(key)
-        .on_press(toggle)
-}
-
-fn chip(label: &str, fill: Color, ink: Color) -> rune::El {
-    text(label)
-        .font(ui())
-        .color(ink)
-        .padding(6.0)
-        .fill(fill)
-        .radius(8.0)
-}
-
-fn ui() -> TextStyle {
-    TextStyle::new(FONT_SIZE_UI, 480.0)
 }
 
 #[cfg(test)]

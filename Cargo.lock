@@ -4138,6 +4138,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=a9da7e3ebf5a8ab9bf19c3015032674b6e042df2#a9da7e3ebf5a8ab9bf19c3015032674b6e042df2"
+dependencies = [
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=a9da7e3ebf5a8ab9bf19c3015032674b6e042df2#a9da7e3ebf5a8ab9bf19c3015032674b6e042df2"
@@ -4723,7 +4733,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]
@@ -5289,6 +5299,7 @@ dependencies = [
  "png 0.18.1",
  "rfd",
  "rune",
+ "rune-kit",
  "serde",
  "serde_json",
  "tracing",
