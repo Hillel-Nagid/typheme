@@ -691,8 +691,10 @@ impl App {
         self.doc_mut()
             .session
             .select(start, Caret::new(offset, typheme_editor::Affinity::After));
+        let prefix: String = chars[start..offset.min(chars.len())].iter().collect();
+        let insert = typheme_editor::accepted_insert(&prefix, &completion);
         self.completions.clear();
-        self.doc_mut().session.insert(completion.insert);
+        self.doc_mut().session.insert(&insert);
         self.after_edit(tx);
     }
 

@@ -20,6 +20,27 @@ pub enum DictionaryAvailability {
     Bundled,
 }
 
+/// Text written when `completion` is accepted. A glyph never replaces a typed word.
+pub fn accepted_insert(prefix: &str, completion: &Completion) -> String {
+    let prefix_is_word = prefix.chars().any(|ch| ch.is_alphabetic());
+    // Greek letters count as alphabetic, so a glyph is "no ASCII letter", not "no letter".
+    let insert_is_glyph = completion
+        .insert
+        .chars()
+        .all(|ch| !ch.is_ascii_alphanumeric());
+    if prefix_is_word && insert_is_glyph && !completion.insert.is_empty() {
+        if completion.label.chars().any(|ch| ch.is_ascii_alphabetic()) {
+            return completion
+                .label
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '#' | '.'))
+                .collect();
+        }
+        return prefix.to_string();
+    }
+    completion.insert.to_string()
+}
+
 pub fn completions(text: &str, offset: usize) -> Vec<Completion> {
     let prefix = prefix_at(text, offset);
     if prefix.is_empty() {
@@ -552,22 +573,36 @@ mod tests {
 
     #[test]
     fn alp_offers_alpha_and_does_not_insert_the_glyph() {
+        use crate::{Affinity, Caret, Session};
+
         let source = "$ alp";
         let end = source.chars().count();
-        assert!(
-            !source.contains('α'),
-            "the typed prefix is still the letters alp"
-        );
         let offered = completions(source, end);
         let alpha = offered
             .iter()
             .find(|item| item.label == "alpha")
             .expect("alp offers the word alpha");
         assert_eq!(alpha.insert, "alpha");
-        assert_ne!(alpha.insert, "α");
-        assert!(
-            offered.iter().all(|item| item.insert != "α"),
-            "querying completions must not produce the glyph, got {offered:?}"
+        let mut session = Session::from_text(source);
+        session.select(end - 3, Caret::new(end, Affinity::After));
+        session.insert(&accepted_insert("alp", alpha));
+        let text = session.buffer().as_text();
+        assert_eq!(text, "$ alpha");
+        assert_eq!(
+            text.chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .collect::<String>(),
+            "alpha"
+        );
+        assert!(!text.contains('α'));
+        let glyph = Completion {
+            label: "α",
+            insert: "α",
+        };
+        assert_eq!(
+            accepted_insert("alp", &glyph),
+            "alp",
+            "a symbol completion must not replace the word"
         );
     }
 
