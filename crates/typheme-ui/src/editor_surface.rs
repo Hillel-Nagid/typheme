@@ -703,10 +703,16 @@ pub fn scroll_offset_for_rect(rect: TextRect, offset_y: f32, viewport_h: f32) ->
 }
 
 /// How many logical pixels one cell of the 5×7 digit bitmap covers.
-/// The digit is at least as tall as the editor font. A 15px font is 21px (3× the bitmap).
+/// The glyph is about as tall as the editor font. A 15px font is 14px (2×).
+/// Scale 1 is the old one-pixel glyph; rounding up to 3× made a 21px bitmap.
 pub fn gutter_digit_scale(font_size: f32) -> i32 {
-    let px = font_size.max(15.0);
-    ((px / 7.0).ceil() as i32).max(3)
+    let px = font_size.max(1.0);
+    ((px / 7.0).round() as i32).max(2)
+}
+
+/// Pixel height of a gutter digit at `font_size`.
+pub fn gutter_digit_height(font_size: f32) -> i32 {
+    7 * gutter_digit_scale(font_size)
 }
 
 pub fn gutter_width_for_lines(line_count: usize, font_size: f32) -> f32 {
@@ -963,10 +969,23 @@ mod tests {
     }
 
     #[test]
-    fn gutter_width_grows_with_line_digits() {
+    fn gutter_digits_match_the_body_text() {
+        let scale = gutter_digit_scale(15.0);
+        let height = gutter_digit_height(15.0);
+        assert_eq!(
+            scale, 2,
+            "a 15px font is a 2× digit, not the 3× giant bitmap"
+        );
         assert!(
-            gutter_digit_scale(15.0) >= 3,
-            "line numbers are at least the editor font tall, not a 2× bitmap"
+            (height - 15).abs() <= 2,
+            "digit height {height}px should match the 15px body"
+        );
+        assert_ne!(height, 7, "not the old one-pixel 5×7 glyph");
+        assert_ne!(height, 21, "not the 3× bitmap that overshot the body");
+        let large = gutter_digit_height(28.0);
+        assert!(
+            (large - 28).abs() <= 3,
+            "digits stay with the font size, got {large}px at 28px"
         );
         let one = gutter_width_for_lines(9, 15.0);
         let three = gutter_width_for_lines(100, 15.0);

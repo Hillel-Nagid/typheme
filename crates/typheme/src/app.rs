@@ -54,6 +54,9 @@ pub struct App {
     backend: Arc<Mutex<ProductionBackend>>,
     pub typst_version: String,
     latest_generation: Arc<AtomicU64>,
+    /// Newest unsaved buffer a live compile should write. An in-flight
+    /// snapshot must not stay on a partial `#p` once this moves on.
+    pending_compile: Arc<Mutex<Option<PendingCompile>>>,
     lsp: Arc<Mutex<Option<LspClient>>>,
     /// LSP, preview follow, and compile scheduling. The key handler only enqueues.
     side: Arc<SideQueue>,
@@ -195,6 +198,13 @@ struct SideJob {
     path: Option<PathBuf>,
 }
 
+#[derive(Clone)]
+struct PendingCompile {
+    generation: u64,
+    source: String,
+    assets: Vec<typheme_typst::AssetFile>,
+}
+
 struct SideQueue {
     job: Mutex<Option<SideJob>>,
     cv: Condvar,
@@ -308,6 +318,7 @@ impl App {
         let lsp = Arc::new(Mutex::new(lsp));
         let backend = Arc::new(Mutex::new(backend));
         let latest_generation = Arc::new(AtomicU64::new(0));
+        let pending_compile = Arc::new(Mutex::new(None));
         let side = Arc::new(SideQueue::new());
         let save_versions = Arc::new(Mutex::new(HashMap::new()));
         spawn_side_worker(
@@ -315,6 +326,7 @@ impl App {
             Arc::clone(&lsp),
             Arc::clone(&backend),
             Arc::clone(&latest_generation),
+            Arc::clone(&pending_compile),
             Arc::clone(&save_versions),
             bus.clone(),
         );
@@ -339,6 +351,7 @@ impl App {
             backend,
             typst_version,
             latest_generation,
+            pending_compile,
             lsp,
             side,
             lsp_starting: false,
@@ -1310,14 +1323,27 @@ impl App {
         self.preview_busy = true;
         let generation = self.doc_mut().preview.request_compile().0;
         self.latest_generation.store(generation, Ordering::Release);
+        let source = self.doc().session.buffer().as_text();
+        let assets = self.doc().assets.clone();
+        let draft_id = self.doc().draft_id.clone();
+        let version = self.doc().session.version();
+        publish_pending(
+            &self.pending_compile,
+            PendingCompile {
+                generation,
+                source: source.clone(),
+                assets: assets.clone(),
+            },
+        );
         launch_compile(CompileLaunch {
             generation,
-            source: self.doc().session.buffer().as_text(),
-            assets: self.doc().assets.clone(),
-            draft_id: self.doc().draft_id.clone(),
-            version: self.doc().session.version(),
+            source,
+            assets,
+            draft_id,
+            version,
             backend: Arc::clone(&self.backend),
             latest: Arc::clone(&self.latest_generation),
+            pending: Arc::clone(&self.pending_compile),
             bus: self.bus.clone(),
             delay,
         });
@@ -2156,6 +2182,7 @@ fn spawn_side_worker(
     lsp: Arc<Mutex<Option<LspClient>>>,
     backend: Arc<Mutex<ProductionBackend>>,
     latest: Arc<AtomicU64>,
+    pending: Arc<Mutex<Option<PendingCompile>>>,
     save_versions: Arc<Mutex<HashMap<String, u64>>>,
     bus: Bus,
 ) {
@@ -2179,6 +2206,29 @@ fn spawn_side_worker(
                 continue;
             };
             let text = job.rope.to_string();
+            if job.compile {
+                let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
+                publish_pending(
+                    &pending,
+                    PendingCompile {
+                        generation,
+                        source: text.clone(),
+                        assets: job.assets.clone(),
+                    },
+                );
+                launch_compile(CompileLaunch {
+                    generation,
+                    source: text.clone(),
+                    assets: job.assets.clone(),
+                    draft_id: job.draft_id.clone(),
+                    version: job.version,
+                    backend: Arc::clone(&backend),
+                    latest: Arc::clone(&latest),
+                    pending: Arc::clone(&pending),
+                    bus: bus.clone(),
+                    delay: Duration::ZERO,
+                });
+            }
             if let Ok(mut lsp) = lsp.lock()
                 && let Some(client) = lsp.as_mut()
             {
@@ -2255,20 +2305,6 @@ fn spawn_side_worker(
                     }
                 });
             }
-            if job.compile {
-                let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
-                launch_compile(CompileLaunch {
-                    generation,
-                    source: text,
-                    assets: job.assets,
-                    draft_id: job.draft_id,
-                    version: job.version,
-                    backend: Arc::clone(&backend),
-                    latest: Arc::clone(&latest),
-                    bus: bus.clone(),
-                    delay: Duration::ZERO,
-                });
-            }
         }
     });
 }
@@ -2295,8 +2331,27 @@ struct CompileLaunch {
     version: u64,
     backend: Arc<Mutex<ProductionBackend>>,
     latest: Arc<AtomicU64>,
+    pending: Arc<Mutex<Option<PendingCompile>>>,
     bus: Bus,
     delay: Duration,
+}
+
+fn publish_pending(slot: &Mutex<Option<PendingCompile>>, compile: PendingCompile) {
+    if let Ok(mut guard) = slot.lock() {
+        let replace = match guard.as_ref() {
+            Some(current) => current.generation <= compile.generation,
+            None => true,
+        };
+        if replace {
+            *guard = Some(compile);
+        }
+    }
+}
+
+/// Bytes a live compile writes. The newest buffer replaces an in-flight
+/// snapshot, so the sidecar cannot stay on `Hello\n#p` after `#pagebreak()`.
+fn newest_compile_source<'a>(snapshot: &'a str, newest: &'a str) -> &'a str {
+    if newest.is_empty() { snapshot } else { newest }
 }
 
 fn launch_compile(job: CompileLaunch) {
@@ -2308,6 +2363,7 @@ fn launch_compile(job: CompileLaunch) {
         version,
         backend,
         latest,
+        pending,
         bus,
         delay,
     } = job;
@@ -2321,31 +2377,56 @@ fn launch_compile(job: CompileLaunch) {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        if latest.load(Ordering::Acquire) != generation {
-            return;
-        }
         let partial_bus = bus.clone();
-        let result = backend
+        let outcome = backend
             .lock()
             .map_err(|_| "Typst backend lock was poisoned".to_owned())
             .and_then(|mut guard| {
+                let ready = pending
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .unwrap_or_else(|| PendingCompile {
+                        generation,
+                        source: source.clone(),
+                        assets,
+                    });
+                if latest.load(Ordering::Acquire) != ready.generation {
+                    return Ok(None);
+                }
+                let text = newest_compile_source(&source, &ready.source).to_owned();
+                let generation = ready.generation;
+                let latest_for_compile = Arc::clone(&latest);
                 guard
                     .compile_preview_progressive(
                         CompileReq {
-                            source,
+                            source: text,
                             generation,
-                            assets,
+                            assets: ready.assets,
                         },
                         |partial| {
                             if latest.load(Ordering::Acquire) == generation {
                                 partial_bus.push(Note::Compiled(Ok(partial)));
                             }
                         },
+                        move || latest_for_compile.load(Ordering::Acquire) == generation,
                     )
+                    .map(Some)
                     .map_err(|error| error.to_string())
             });
-        if latest.load(Ordering::Acquire) == generation {
-            bus.push(Note::Compiled(result));
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(event)) => {
+                if latest.load(Ordering::Acquire) == event.generation {
+                    bus.push(Note::Compiled(Ok(event)));
+                }
+            }
+            Err(error) => {
+                let superseded = error.contains("compile superseded");
+                if !superseded && latest.load(Ordering::Acquire) == generation {
+                    bus.push(Note::Compiled(Err(error)));
+                }
+            }
         }
     });
 }
@@ -2572,6 +2653,23 @@ fn pasting_an_image_inserts_it_into_the_rope() {
         .find(|asset| asset.path.contains("pasted-"))
         .expect("pasted asset");
     assert_eq!(asset.bytes, png_bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn compile_source_does_not_stop_at_a_partial_hash() {
+    let partial = "Hello\n#p";
+    let full = "Hello\n#pagebreak()\nWorld";
+    let source = newest_compile_source(partial, full);
+    assert_eq!(source, full);
+    assert!(
+        source.contains("#pagebreak()") && source.contains("World"),
+        "compile source stopped at a partial #p: {source:?}"
+    );
+    assert!(
+        !source.ends_with("#p"),
+        "compile source stopped at a partial #p: {source:?}"
+    );
 }
 
 #[cfg(test)]

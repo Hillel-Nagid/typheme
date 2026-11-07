@@ -188,9 +188,15 @@ impl ProductionBackend {
         &mut self,
         req: CompileReq,
         on_partial: impl FnMut(PreviewEvent),
+        mut keep_going: impl FnMut() -> bool,
     ) -> Result<PreviewEvent, TypstError> {
+        if !keep_going() {
+            return Err(TypstError::Process("compile superseded".into()));
+        }
         match self {
-            Self::Sidecar(backend) => backend.compile_preview_progressive(req, on_partial),
+            Self::Sidecar(backend) => {
+                backend.compile_preview_progressive(req, on_partial, keep_going)
+            }
             Self::InProcess(backend) => {
                 let event = backend.compile_preview(req)?;
                 Ok(event)
