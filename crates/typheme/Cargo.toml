@@ -12,11 +12,8 @@ name = "typheme"
 path = "src/main.rs"
 
 [dependencies]
-iced.workspace = true
-tokio.workspace = true
-arboard.workspace = true
 png.workspace = true
-rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
+rune.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

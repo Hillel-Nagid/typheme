@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "iced 0.14 shell, desk/paper tokens, and chrome widgets."
+description = "Rune shell tokens, BiDi editor surface, and preview page model."
 
 [dependencies]
-iced.workspace = true
+png.workspace = true
 resvg.workspace = true
+rune.workspace = true
 typheme-preview.workspace = true
 typheme-editor.workspace = true

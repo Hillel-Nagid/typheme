@@ -201,11 +201,10 @@ impl SidecarBackend {
                 String::from_utf8_lossy(&output.stderr).into_owned()
             }));
         }
-        if pages.iter().any(|page| {
-            page.svg
-                .as_ref()
-                .is_none_or(|svg| svg.is_empty())
-        }) {
+        if pages
+            .iter()
+            .any(|page| page.svg.as_ref().is_none_or(|svg| svg.is_empty()))
+        {
             return Err(TypstError::Process(
                 "Typst compile produced pages without SVG payloads".into(),
             ));

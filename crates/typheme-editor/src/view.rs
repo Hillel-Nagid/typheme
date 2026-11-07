@@ -88,7 +88,7 @@ impl Fenwick {
             } else {
                 self.tree[cursor] = self.tree[cursor].saturating_sub((-delta) as u64);
             }
-            cursor += cursor & cursor.wrapping_neg();
+            cursor += cursor.isolate_lowest_one();
         }
     }
 
@@ -97,7 +97,7 @@ impl Fenwick {
         let mut sum = 0u64;
         while cursor > 0 {
             sum += self.tree[cursor];
-            cursor -= cursor & cursor.wrapping_neg();
+            cursor -= cursor.isolate_lowest_one();
         }
         sum
     }
@@ -169,7 +169,8 @@ impl LayoutEngine {
         let text_changed = !self.view.ready || self.view.epoch != epoch;
         self.view.width = width;
         self.view.font_size = font_size;
-        self.view.line_height = crate::layout::snapped_metrics(font_size, self.line_height_ratio).line_height;
+        self.view.line_height =
+            crate::layout::snapped_metrics(font_size, self.line_height_ratio).line_height;
         if (self.view.advance_font - font_size).abs() > 0.01 || self.view.advance <= 0.0 {
             let rows = self.layout_rows("M", 10_000.0, font_size, 0, false, None);
             self.view.advance = rows
