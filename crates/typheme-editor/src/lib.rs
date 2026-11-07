@@ -27,4 +27,6 @@ pub use selection::{Affinity, Caret, Selection};
 pub use session::{Edit, Session};
 pub use structure::{Heading, Label, Reference, StructureIndex};
 pub use typst_isolate::{IsolateKind, IsolateSpan, ltr_spans, with_ltr_isolates};
-pub use writing::{Completion, DictionaryAvailability, SpellingIssue, completions, spellcheck};
+pub use writing::{
+    Completion, DictionaryAvailability, SpellingIssue, completions, spellcheck, symbol_completions,
+};

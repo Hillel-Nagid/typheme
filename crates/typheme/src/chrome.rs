@@ -69,9 +69,29 @@ pub fn primary(label: impl Into<String>) -> Button {
         .control_size(ControlSize::Regular)
 }
 
-/// Warm ink for a state that is not the accent, such as a frozen preview.
+/// Warm ink for a compact control. Preview uses [`bar_warm`] at the larger size.
+#[allow(dead_code)]
 pub fn warm(label: impl Into<String>) -> Button {
     Button::new(label)
         .variant(ButtonVariant::Warning)
         .control_size(ControlSize::Small)
+}
+
+/// Preview-bar controls. Regular size so zoom, fit, and page nav are clickable.
+pub fn bar_ghost(label: impl Into<String>) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+}
+
+pub fn bar_marked(label: impl Into<String>) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Regular)
+}
+
+pub fn bar_warm(label: impl Into<String>) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Warning)
+        .control_size(ControlSize::Regular)
 }

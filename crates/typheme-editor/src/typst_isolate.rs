@@ -52,13 +52,15 @@ pub fn ltr_spans(text: &str) -> Vec<IsolateSpan> {
 
 /// Open multiline construct at the start of a logical line.
 ///
-/// Isolates never contain a newline, but a block comment or raw fence can, so a
-/// continuation line still needs to know it is inside one.
+/// Isolates never contain a newline, but a block comment, raw fence, or math
+/// dollar can, so a continuation line still needs to know it is inside one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carry {
     None,
     BlockComment,
     Raw(u8),
+    /// An opening `$` on an earlier line has not been closed yet.
+    Math,
 }
 
 impl Carry {
@@ -66,7 +68,9 @@ impl Carry {
         match self {
             Self::None => 0,
             Self::BlockComment => 1,
-            Self::Raw(ticks) => ticks.saturating_add(2),
+            // 255 is reserved for math. Raw fences are a handful of backticks.
+            Self::Raw(ticks) => ticks.saturating_add(2).min(254),
+            Self::Math => 255,
         }
     }
 
@@ -74,6 +78,7 @@ impl Carry {
         match byte {
             0 => Self::None,
             1 => Self::BlockComment,
+            255 => Self::Math,
             ticks => Self::Raw(ticks.saturating_sub(2)),
         }
     }
@@ -134,6 +139,20 @@ pub fn isolate_line<'a>(line: &'a str, incoming: Carry) -> (std::borrow::Cow<'a,
                     return (Cow::Owned(out), Carry::Raw(ticks as u8));
                 }
             }
+            Carry::Math if rest.is_empty() => {
+                return finish_carry(line, out, Carry::Math);
+            }
+            Carry::Math => {
+                if let Some(rel) = unescaped_dollar(rest) {
+                    let end = rel + 1;
+                    push_wrapped(&mut out, &rest[..end]);
+                    rest = &rest[end..];
+                    carry = Carry::None;
+                } else {
+                    push_wrapped(&mut out, rest);
+                    return (Cow::Owned(out), Carry::Math);
+                }
+            }
         }
     }
 }
@@ -155,6 +174,10 @@ pub(crate) fn carry_after(line: &str, incoming: Carry) -> Carry {
                 None => Carry::Raw(ticks as u8),
             }
         }
+        Carry::Math => match unescaped_dollar(line) {
+            Some(rel) => outgoing_carry(&line[rel + 1..]),
+            None => Carry::Math,
+        },
     }
 }
 
@@ -218,8 +241,43 @@ fn outgoing_carry(line: &str) -> Carry {
                 Carry::Raw(ticks as u8)
             }
         }
+        IsolateKind::Math if unclosed_math(&line[last.range.clone()]) => Carry::Math,
         _ => Carry::None,
     }
+}
+
+fn unescaped_dollar(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            return Some(i);
+        }
+        i += next_char_len(bytes, i);
+    }
+    None
+}
+
+/// True when `$` delimiters in `body` leave math open (an odd count).
+fn unclosed_math(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            count += 1;
+        }
+        i += next_char_len(bytes, i);
+    }
+    count % 2 == 1
 }
 
 /// Insert LRI/PDI around each island. Isolates stay inside one line.
@@ -316,9 +374,6 @@ fn scan_math(text: &str, start: usize) -> Option<IsolateSpan> {
     let bytes = text.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            break;
-        }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
@@ -376,16 +431,27 @@ fn scan_hash(text: &str, start: usize) -> Option<IsolateSpan> {
             kind: IsolateKind::Hash,
         });
     }
-    if bytes[i] == b'(' {
-        i = attach_hash_suffix(bytes, scan_balanced(bytes, i, b'(', b')')?);
+    if matches!(bytes[i], b'(' | b'[' | b'{') {
+        let (open, close) = match bytes[i] {
+            b'(' => (b'(', b')'),
+            b'[' => (b'[', b']'),
+            _ => (b'{', b'}'),
+        };
+        // A call that runs past the line still colors the `#` and the opener.
+        // Dropping the whole span is what left `#pagebreak()` uncolored.
+        if let Some(end) = scan_balanced(bytes, i, open, close) {
+            i = attach_hash_suffix(bytes, end);
+        } else {
+            i += 1;
+        }
     } else if is_ident_start(bytes[i]) {
         let ident_end = scan_ident(bytes, i);
         let keyword = &text[start + 1..ident_end];
         i = attach_hash_suffix(bytes, ident_end);
         if matches!(keyword, "set" | "show" | "let" | "import" | "include")
-            && let Some(end) = scan_keyword_tail(bytes, i)
+            && let Some(end) = scan_keyword_tail(bytes, ident_end)
         {
-            i = end;
+            i = i.max(end);
         }
     } else {
         return None;
@@ -669,6 +735,25 @@ mod tests {
         let raw = "לפני ```typ\n#let x = 1\n``` אחרי";
         assert_eq!(stitch(raw), with_ltr_isolates(raw));
         assert_eq!(stitch("plain\nline"), with_ltr_isolates("plain\nline"));
+    }
+
+    #[test]
+    fn pagebreak_call_is_a_hash_span() {
+        assert_eq!(kinds("#pagebreak()"), [(IsolateKind::Hash, "#pagebreak()")]);
+    }
+
+    #[test]
+    fn math_and_cases_continue_past_a_newline() {
+        let text = "$\ncases(\n$";
+        let got = kinds(text);
+        assert!(
+            got.iter()
+                .any(|(kind, body)| *kind == IsolateKind::Math && body.contains("cases")),
+            "cases should stay in math across the newline, got {got:?}"
+        );
+        assert_eq!(carry_after("$", Carry::None), Carry::Math);
+        assert_eq!(carry_after("cases(", Carry::Math), Carry::Math);
+        assert_eq!(carry_after("$", Carry::Math), Carry::None);
     }
 
     #[test]

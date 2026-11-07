@@ -12,30 +12,17 @@ use typheme_ui::tokens::Mode;
 use typheme_ui::{Command, Palette, first_command, matching_commands};
 
 use crate::app::{App, Drawer, MenuId};
-use crate::chrome::{ghost, marked, quiet, shell_kit, warm};
+use crate::chrome::{bar_ghost, bar_marked, bar_warm, ghost, marked, quiet, shell_kit};
 use crate::prefs::ThemePreference;
-
-const SYMBOLS: &[(&str, &str)] = &[
-    ("alpha", "α"),
-    ("beta", "β"),
-    ("gamma", "γ"),
-    ("lambda", "λ"),
-    ("sum", "∑"),
-    ("integral", "∫"),
-    ("arrow right", "→"),
-    ("arrow left", "←"),
-    ("not equal", "≠"),
-    ("approximately", "≈"),
-    ("infinity", "∞"),
-    ("hebrew alef", "א"),
-];
 
 pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
     let scale = cx.env().scale.max(1.0);
     app.editor.set_scale(scale);
     app.preview.borrow_mut().set_device_scale(scale);
-    let p = app.palette();
-    let kit = shell_kit(app.mode == Mode::Dark, &p);
+    app.observe_system_dark(cx.env().system_dark);
+    let dark = app.effective_dark();
+    let p = Palette::for_mode(if dark { Mode::Dark } else { Mode::Light });
+    let kit = shell_kit(dark, &p);
     let mut shell = col().w_full().h_full().fill(kit.c.page);
     if !app.focus_mode {
         shell = shell.child(menu_bar(app, &kit));
@@ -43,9 +30,6 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>) -> rune::El {
     }
     if app.doc().find.open {
         shell = shell.child(find_bar(app, &kit));
-    }
-    if app.symbol_picker {
-        shell = shell.child(symbol_bar(app, &kit));
     }
     if app.command_palette {
         shell = shell.child(command_bar(app, &kit));
@@ -68,7 +52,10 @@ fn workspace(app: &App, kit: &Kit, p: Palette) -> rune::El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .on_layout(|app: &mut App, rect| app.note_width(rect[2]));
+        .on_layout(|app: &mut App, rect| {
+            app.note_width(rect[2]);
+            app.sync_os_theme();
+        });
     if let Some(drawer) = app.drawer {
         body = body.child(structure_drawer(app, drawer, kit));
         body = body.child(
@@ -150,8 +137,8 @@ fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                         app.editor
                             .set_viewport(app.editor.scroll_y(), rect[2], rect[3]);
                     })
-                    .child(
-                        el().h(height).w_full().child(
+                    .child({
+                        let mut sheet = el().h(height).w_full().child(
                             el().key("editor-paper")
                                 .sticky_top(0.0)
                                 .h(paper_h)
@@ -164,8 +151,12 @@ fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                                 .ime_cursor()
                                 .on_key(|app: &mut App, event, tx| app.editor_keys(event, tx))
                                 .on_drag(|app: &mut App, drag, tx| app.editor_drag(drag, tx)),
-                        ),
-                    ),
+                        );
+                        if !app.completions.is_empty() {
+                            sheet = sheet.child(completion_popup(app, kit).absolute(8.0, 8.0));
+                        }
+                        sheet
+                    }),
             ),
         &kit.elevation.raised,
     )
@@ -187,10 +178,13 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
     let mut pages = el().w(content_w.max(1.0)).h(content_h.max(1.0));
     if app.pages.is_empty() {
         pages = pages.child(
-            text("Compiling preview…")
-                .font(kit.ty.ui)
-                .color(kit.c.text_faint)
-                .absolute(16.0, 16.0),
+            text(preview_status(
+                app.preview_busy,
+                app.compile_error.as_deref(),
+            ))
+            .font(kit.ty.ui)
+            .color(kit.c.text_faint)
+            .absolute(16.0, 16.0),
         );
     }
     for (index, page) in app.pages.iter().enumerate() {
@@ -272,14 +266,15 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
         format!("{zoom}%")
     };
     let follow_button = if frozen_nav {
-        warm(label)
+        bar_warm(label)
     } else {
-        marked(label)
+        bar_marked(label)
     };
     row()
-        .h(28.0)
+        .h(44.0)
         .center_y()
-        .gap(6.0)
+        .gap(8.0)
+        .px(8.0)
         .child(
             follow_button
                 .on_press(|app: &mut App| app.toggle_frozen())
@@ -287,22 +282,22 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
         )
         .child(el().grow(1.0))
         .child(
-            ghost("−")
+            bar_ghost("−")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomOut, tx))
                 .build(kit),
         )
         .child(
-            ghost(zoom_label)
+            bar_ghost(zoom_label)
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomFit, tx))
                 .build(kit),
         )
         .child(
-            ghost("+")
+            bar_ghost("+")
                 .on_press_tx(|app: &mut App, tx| app.run_command(Command::ZoomIn, tx))
                 .build(kit),
         )
         .child(
-            ghost("‹")
+            bar_ghost("‹")
                 .on_press_tx(|app: &mut App, tx| {
                     if !app.doc().preview.mode.is_frozen() {
                         app.prev_page(tx);
@@ -310,9 +305,9 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
                 })
                 .build(kit),
         )
-        .child(text(page).font(kit.ty.small).color(kit.c.text_muted))
+        .child(text(page).font(kit.ty.ui).color(kit.c.text_base))
         .child(
-            ghost("›")
+            bar_ghost("›")
                 .on_press_tx(|app: &mut App, tx| {
                     if !app.doc().preview.mode.is_frozen() {
                         app.next_page(tx);
@@ -320,6 +315,23 @@ fn preview_header(app: &App, kit: &Kit, _p: Palette) -> rune::El {
                 })
                 .build(kit),
         )
+}
+
+/// What the empty preview shows. A failed compile must not stay on "Compiling".
+pub fn preview_status(busy: bool, error: Option<&str>) -> String {
+    if let Some(error) = error {
+        let line = error.lines().next().unwrap_or(error).trim();
+        let end = line
+            .char_indices()
+            .nth(160)
+            .map(|(index, _)| index)
+            .unwrap_or(line.len());
+        format!("Preview failed: {}", &line[..end])
+    } else if busy {
+        "Compiling preview…".to_owned()
+    } else {
+        "No preview".to_owned()
+    }
 }
 
 fn menu_bar(app: &App, kit: &Kit) -> rune::El {
@@ -480,37 +492,28 @@ fn find_bar(app: &App, kit: &Kit) -> rune::El {
         )
 }
 
-fn symbol_bar(app: &App, kit: &Kit) -> rune::El {
-    let query = app.symbol_query.text.to_lowercase();
-    let mut bar = row()
+fn completion_popup(app: &App, kit: &Kit) -> rune::El {
+    let mut list = col()
         .fill(kit.c.layer_01)
-        .center_y()
-        .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .child(
-            TextInput::new(&app.symbol_query)
-                .placeholder("Symbol")
-                .width(Some(160.0))
-                .on_edit(|app: &mut App| &mut app.symbol_query)
-                .build(kit),
-        );
-    for (name, symbol) in SYMBOLS
-        .iter()
-        .filter(|(name, symbol)| {
-            query.is_empty() || name.contains(&query) || symbol.contains(&query)
-        })
-        .take(8)
-    {
-        let label = format!("{symbol} {name}");
-        let symbol = (*symbol).to_owned();
-        bar = bar.child(
+        .border(1.0, kit.c.border_muted)
+        .radius(kit.radius.md)
+        .px(6.0)
+        .py(4.0)
+        .gap(2.0);
+    for (index, item) in app.completions.iter().enumerate().take(8) {
+        let label = item.label.to_owned();
+        let button = if index == app.completion_index {
+            marked(label)
+        } else {
             ghost(label)
-                .on_press_tx(move |app: &mut App, tx| app.insert_symbol(&symbol, tx))
+        };
+        list = list.child(
+            button
+                .on_press_tx(move |app: &mut App, tx| app.accept_completion(index, tx))
                 .build(kit),
         );
     }
-    bar
+    list
 }
 
 fn command_bar(app: &App, kit: &Kit) -> rune::El {
@@ -970,14 +973,28 @@ impl App {
 
     pub fn toggle_theme(&mut self) {
         self.menu = None;
-        self.preferences.theme = match self.preferences.theme {
-            ThemePreference::Light => ThemePreference::Dark,
-            ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
+        let dark = self.effective_dark();
+        self.preferences.theme = if dark {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
         };
-        self.mode = match self.preferences.theme {
-            ThemePreference::Dark => typheme_ui::Mode::Dark,
-            _ => typheme_ui::Mode::Light,
-        };
+        self.sync_os_theme();
+        self.painted_dark.set(self.mode == typheme_ui::Mode::Dark);
         self.editor.set_palette(self.palette());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_status;
+
+    #[test]
+    fn a_failed_compile_is_not_left_on_compiling() {
+        let failed = preview_status(false, Some("error: unknown variable: cases"));
+        assert!(failed.contains("Preview failed"));
+        assert!(!failed.contains("Compiling"));
+        assert_eq!(preview_status(true, None), "Compiling preview…");
+        assert_eq!(preview_status(false, None), "No preview");
     }
 }

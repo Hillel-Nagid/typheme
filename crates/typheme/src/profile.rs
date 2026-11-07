@@ -201,6 +201,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typing_burst_editor_frames_stay_within_16ms() {
+        let mut runtime = runtime();
+        let mut samples = Vec::with_capacity(220);
+        for _ in 0..220 {
+            let started = Instant::now();
+            runtime.key(KeyEvent {
+                key: Key::Text("x".into()),
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.0);
+            samples.push(started.elapsed().as_micros());
+        }
+        let max = samples.iter().copied().max().unwrap_or(0);
+        let mut sorted = samples.clone();
+        let mid = median(&mut sorted);
+        eprintln!(
+            "typing_burst n={} max_us={max} median_us={mid}",
+            samples.len()
+        );
+        if cfg!(debug_assertions) {
+            return;
+        }
+        assert!(
+            samples.len() >= 200,
+            "the burst has to cover at least 200 characters"
+        );
+        assert!(
+            max <= 16_000,
+            "editor frame {max} µs exceeds 16 ms; worst samples {:?}",
+            samples.iter().rev().take(8).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn idle_poll_does_not_request_a_frame() {
+        let mut runtime = runtime();
+        let mut quiet = 0;
+        for _ in 0..120 {
+            runtime.frame(16.0);
+            let mut changed = true;
+            runtime.update(|app, tx| {
+                changed = app.poll(0.0, tx);
+            });
+            if changed {
+                quiet = 0;
+            } else {
+                quiet += 1;
+                if quiet == 3 {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        panic!("poll never went idle; a repaint trigger is still firing with no input");
+    }
+
+    #[test]
     fn snappy_profile_prints_samples() {
         let paint_us = time_editor_paint();
         let raster_us = time_page_raster();

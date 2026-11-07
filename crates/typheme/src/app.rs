@@ -3,6 +3,7 @@
 //! Async work (compile, save, toolchain) posts [`Note`]s that `poll` applies on
 //! the UI thread. The editor buffer itself stays on ropey + cosmic-text.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{Drag, FileDialogOptions, Key, KeyEvent, Phase, Pixels, TextEdit, Tx, Waker};
-use typheme_editor::{Caret, VisualDirection};
+use typheme_editor::{Caret, Completion, StructureIndex, VisualDirection};
 use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
     SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest,
@@ -23,7 +24,7 @@ use typheme_ui::{
 
 use crate::document::{Document, SavePayload};
 use crate::lsp::LspClient;
-use crate::prefs::{Preferences, ThemePreference};
+use crate::prefs::{Preferences, resolve_dark, system_prefers_dark};
 use crate::prefs_window::{self, PrefsCommand, PrefsSnapshot};
 use crate::shell;
 
@@ -38,7 +39,11 @@ pub struct App {
     pub pages: Vec<PageImage>,
     pub preview_visible: bool,
     pub drawer: Option<Drawer>,
-    pub symbol_picker: bool,
+    /// Typst and symbol completions for the caret. Empty hides the popup.
+    pub completions: Vec<Completion>,
+    pub completion_index: usize,
+    /// True from the moment a compile is requested until a result arrives.
+    pub preview_busy: bool,
     pub focus_mode: bool,
     pre_focus_preview: bool,
     pre_focus_drawer: Option<Drawer>,
@@ -68,9 +73,14 @@ pub struct App {
     pub find_query: TextEdit,
     pub find_replace: TextEdit,
     pub command_query: TextEdit,
-    pub symbol_query: TextEdit,
     pub diag_filter: TextEdit,
     preview_nav_lock: bool,
+    /// OS dark bit reported by the window, combined with the registry/gsettings read.
+    pub(crate) os_dark: Cell<bool>,
+    pub(crate) painted_dark: Cell<bool>,
+    /// Page indexes still waiting to be rasterized, one per frame.
+    raster_todo: Vec<usize>,
+    raster_fingerprint: u64,
     bus: Bus,
     spell_ticket: u64,
     last_title: String,
@@ -128,6 +138,11 @@ enum Note {
         draft_id: String,
         version: u64,
         issues: Vec<typheme_editor::SpellingIssue>,
+    },
+    Structure {
+        draft_id: String,
+        version: u64,
+        index: StructureIndex,
     },
     Update(Result<(String, bool), String>),
     PollLsp,
@@ -252,7 +267,9 @@ impl App {
             pages: Vec::new(),
             preview_visible: true,
             drawer: None,
-            symbol_picker: false,
+            completions: Vec::new(),
+            completion_index: 0,
+            preview_busy: false,
             focus_mode: false,
             pre_focus_preview: true,
             pre_focus_drawer: None,
@@ -282,9 +299,12 @@ impl App {
             find_query: TextEdit::new(""),
             find_replace: TextEdit::new(""),
             command_query: TextEdit::new(""),
-            symbol_query: TextEdit::new(""),
             diag_filter: TextEdit::new(""),
             preview_nav_lock: false,
+            os_dark: Cell::new(system_prefers_dark()),
+            painted_dark: Cell::new(false),
+            raster_todo: Vec::new(),
+            raster_fingerprint: 0,
             bus,
             spell_ticket: 0,
             save_versions: Arc::new(Mutex::new(HashMap::new())),
@@ -325,6 +345,16 @@ impl App {
         let _ = waker;
     }
 
+    /// Repaint triggers. `poll` returns true only when something on screen changed:
+    /// - a note that actually changed state (`apply_note`)
+    /// - a preferences command
+    /// - the preview page index moving because the user scrolled
+    /// - one deferred preview raster (large documents, one page per frame)
+    ///
+    /// Keystrokes do not come through here. `after_edit` paints the editor and
+    /// uses `live_only` so the chrome, preview, and outline stay off that path.
+    /// Unchanged diagnostics, an unchanged outline, and an idle poll return false
+    /// and do not present a frame.
     pub fn poll(&mut self, _time: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
         for note in self.bus.take() {
@@ -350,6 +380,9 @@ impl App {
             changed = true;
         } else if self.preview_nav_lock && page == self.doc().preview.page {
             self.preview_nav_lock = false;
+        }
+        if self.raster_one_pending() {
+            changed = true;
         }
         changed
     }
@@ -443,6 +476,32 @@ impl App {
         Palette::for_mode(self.mode)
     }
 
+    pub fn effective_dark(&self) -> bool {
+        resolve_dark(
+            self.preferences.theme,
+            self.os_dark.get() || system_prefers_dark(),
+        )
+    }
+
+    /// Remember a dark-mode bit from the window. A `true` report sticks; a light
+    /// window does not override a dark registry or `TYPHEME_DARK` read.
+    pub fn observe_system_dark(&self, reported: bool) {
+        if reported {
+            self.os_dark.set(true);
+        }
+        let dark = self.effective_dark();
+        if self.painted_dark.get() != dark {
+            self.painted_dark.set(dark);
+            let mode = if dark { Mode::Dark } else { Mode::Light };
+            self.editor.set_palette(Palette::for_mode(mode));
+        }
+    }
+
+    pub fn sync_os_theme(&mut self) {
+        let dark = self.effective_dark();
+        self.mode = if dark { Mode::Dark } else { Mode::Light };
+    }
+
     pub fn doc(&self) -> &Document {
         &self.documents[self.active]
     }
@@ -512,7 +571,10 @@ impl App {
             Command::ZoomIn => self.zoom_in(),
             Command::ZoomOut => self.zoom_out(),
             Command::ZoomActual => self.zoom_actual(),
-            Command::InsertSymbol => self.symbol_picker = !self.symbol_picker,
+            Command::InsertSymbol => {
+                self.completions = typheme_editor::symbol_completions("");
+                self.completion_index = 0;
+            }
             Command::TypstDocs => {
                 let _ = tx.open_url("https://typst.app/docs/");
             }
@@ -613,10 +675,25 @@ impl App {
         self.reveal_preview(tx);
     }
 
-    pub fn insert_symbol(&mut self, symbol: &str, tx: &mut Tx) {
-        self.symbol_picker = false;
-        self.symbol_query.replace_text("");
-        self.insert(symbol, tx);
+    pub fn accept_completion(&mut self, index: usize, tx: &mut Tx) {
+        let Some(completion) = self.completions.get(index).cloned() else {
+            return;
+        };
+        let text = self.doc().session.buffer().as_text();
+        let offset = self.doc().session.selection().caret_offset();
+        let chars: Vec<char> = text.chars().collect();
+        let mut start = offset.min(chars.len());
+        while start > 0
+            && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '#' | '@' | '_'))
+        {
+            start -= 1;
+        }
+        self.doc_mut()
+            .session
+            .select(start, Caret::new(offset, typheme_editor::Affinity::After));
+        self.completions.clear();
+        self.doc_mut().session.insert(completion.insert);
+        self.after_edit(tx);
     }
 
     pub fn choose_toolchain(&mut self, tx: &mut Tx) {
@@ -752,7 +829,8 @@ impl App {
             return true;
         }
         if shift && !alt && ch == 'p' {
-            self.symbol_picker = !self.symbol_picker;
+            self.completions = typheme_editor::symbol_completions("");
+            self.completion_index = 0;
             return true;
         }
         if shift && !alt && ch == 'f' {
@@ -789,6 +867,19 @@ impl App {
             Key::Right if event.mods.cmd => self.move_word(1, shift, tx),
             Key::Left => self.move_visual(VisualDirection::Left, shift, tx),
             Key::Right => self.move_visual(VisualDirection::Right, shift, tx),
+            Key::Up if !shift && !self.completions.is_empty() => {
+                self.completion_index = self.completion_index.saturating_sub(1);
+                true
+            }
+            Key::Down if !shift && !self.completions.is_empty() => {
+                let last = self.completions.len().saturating_sub(1);
+                self.completion_index = (self.completion_index + 1).min(last);
+                true
+            }
+            Key::Escape if !self.completions.is_empty() => {
+                self.completions.clear();
+                true
+            }
             Key::Up => self.move_vertical(-1, shift, tx),
             Key::Down => self.move_vertical(1, shift, tx),
             Key::PageUp => self.move_vertical(-self.editor.page_lines(), shift, tx),
@@ -832,7 +923,11 @@ impl App {
                 true
             }
             Key::Tab => {
-                self.insert("\t", tx);
+                if self.completions.is_empty() {
+                    self.insert("\t", tx);
+                } else {
+                    self.accept_completion(self.completion_index, tx);
+                }
                 true
             }
             Key::Command(ch) if !shift && !alt && *ch == 'a' => {
@@ -1007,29 +1102,30 @@ impl App {
     }
 
     fn complete(&mut self, tx: &mut Tx) {
+        if self.completions.is_empty() {
+            self.refresh_completions();
+        }
+        if self.completions.is_empty() {
+            self.completions = typheme_editor::symbol_completions("");
+            self.completion_index = 0;
+            return;
+        }
+        self.accept_completion(self.completion_index, tx);
+    }
+
+    fn refresh_completions(&mut self) {
         let text = self.doc().session.buffer().as_text();
         let offset = self.doc().session.selection().caret_offset();
-        let Some(completion) = typheme_editor::completions(&text, offset)
-            .into_iter()
-            .next()
-        else {
-            return;
-        };
-        let chars: Vec<char> = text.chars().collect();
-        let mut start = offset.min(chars.len());
-        while start > 0
-            && (chars[start - 1].is_alphanumeric() || matches!(chars[start - 1], '#' | '@' | '_'))
-        {
-            start -= 1;
+        let next = typheme_editor::completions(&text, offset);
+        if next != self.completions {
+            self.completions = next;
+            self.completion_index = 0;
         }
-        self.doc_mut()
-            .session
-            .select(start, Caret::new(offset, typheme_editor::Affinity::After));
-        self.doc_mut().session.insert(completion.insert);
-        self.after_edit(tx);
     }
 
     fn after_edit(&mut self, tx: &mut Tx) {
+        // Modeline only. The outline walks the whole buffer and runs on the
+        // compile thread; doing it here made a large file miss the frame.
         self.doc_mut().refresh_settings();
         self.sync_editor();
         self.sync_lsp();
@@ -1038,6 +1134,9 @@ impl App {
         self.schedule_compile(Duration::from_millis(40));
         self.schedule_spell();
         self.schedule_autosave();
+        let before = self.completions.clone();
+        self.refresh_completions();
+        let completions_changed = self.completions != before;
         let title = self.doc().title();
         let title_changed = self.last_title != title;
         if title_changed {
@@ -1045,9 +1144,10 @@ impl App {
             tx.set_title(title);
         }
         // The glyph buffer updates on its own. Rebuilding the chrome on every
-        // character is what made typing hitch.
+        // character is what made typing hitch. The completion popup is chrome,
+        // so it is the one edit that still rebuilds the view.
         tx.instant();
-        if !title_changed {
+        if !title_changed && !completions_changed {
             tx.live_only();
         }
     }
@@ -1094,8 +1194,14 @@ impl App {
             return;
         }
         let caret = self.doc().session.selection().caret_offset();
+        let before_page = self.doc().preview.page;
+        let before_highlight = self.doc().preview.highlight;
         self.doc_mut().preview.follow_caret(caret);
-        self.push_preview_model();
+        if self.doc().preview.page != before_page
+            || self.doc().preview.highlight != before_highlight
+        {
+            self.push_preview_model();
+        }
     }
 
     fn sync_lsp(&mut self) {
@@ -1135,6 +1241,7 @@ impl App {
     }
 
     fn schedule_compile(&mut self, delay: Duration) {
+        self.preview_busy = true;
         let generation = self.doc_mut().preview.request_compile().0;
         self.latest_generation.store(generation, Ordering::Release);
         let source = self.doc().session.buffer().as_text();
@@ -1142,7 +1249,15 @@ impl App {
         let backend = Arc::clone(&self.backend);
         let latest = Arc::clone(&self.latest_generation);
         let bus = self.bus.clone();
+        let draft_id = self.doc().draft_id.clone();
+        let version = self.doc().session.version();
         std::thread::spawn(move || {
+            let index = StructureIndex::parse(&source);
+            bus.push(Note::Structure {
+                draft_id,
+                version,
+                index,
+            });
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
@@ -1517,10 +1632,12 @@ impl App {
     }
 
     fn apply_preferences(&mut self) {
-        self.mode = match self.preferences.theme {
-            ThemePreference::Light | ThemePreference::System => Mode::Light,
-            ThemePreference::Dark => Mode::Dark,
-        };
+        let dark = resolve_dark(
+            self.preferences.theme,
+            self.os_dark.get() || system_prefers_dark(),
+        );
+        self.mode = if dark { Mode::Dark } else { Mode::Light };
+        self.painted_dark.set(dark);
         self.editor.set_palette(self.palette());
         self.editor
             .set_font_family(self.preferences.editor_font.family_name());
@@ -1686,35 +1803,82 @@ impl App {
     fn refresh_pages(&mut self) {
         let fingerprint = self.preview_fingerprint();
         let draft = self.doc().draft_id.clone();
+        let count = self.preview.borrow().page_count();
         if let Some((cached, pages)) = self.preview_rasters.get(&draft)
             && *cached == fingerprint
+            && pages.len() == count
             && !pages.is_empty()
         {
             self.pages = pages.clone();
+            self.raster_todo.clear();
+            self.raster_fingerprint = fingerprint;
             return;
         }
-        let count = self.preview.borrow().page_count();
+        self.raster_fingerprint = fingerprint;
+        let current =
+            (self.doc().preview.page.saturating_sub(1) as usize).min(count.saturating_sub(1));
+        // Two pages (a `#pagebreak()`) raster now. A long document shows the
+        // current page on this frame and the rest one page per poll, so open
+        // does not sit on "Compiling preview…" while every SVG is drawn.
+        let now: Vec<usize> = if count <= 2 {
+            (0..count).collect()
+        } else {
+            vec![current]
+        };
+        self.raster_todo = (0..count).filter(|index| !now.contains(index)).collect();
         let mut pages = Vec::with_capacity(count);
         for index in 0..count {
-            let Some((width, height, rgba)) = self.preview.borrow().page_rgba(index) else {
+            if now.contains(&index)
+                && let Some(image) = self.raster_page(index)
+            {
+                pages.push(image);
                 continue;
-            };
+            }
             let frame = self.preview.borrow().page_frames().get(index).copied();
-            let pixels = Pixels::new();
-            pixels.set(width, height, rgba);
-            let (width, height) =
-                frame.map_or((width as f32, height as f32), |(_, _, w, h)| (w, h));
+            let (width, height) = frame.map_or((1.0, 1.0), |(_, _, w, h)| (w, h));
             pages.push(PageImage {
-                pixels,
+                pixels: Pixels::new(),
                 width,
                 height,
             });
         }
-        if !pages.is_empty() {
-            self.preview_rasters
-                .insert(draft, (fingerprint, pages.clone()));
-        }
         self.pages = pages;
+        if self.raster_todo.is_empty() && !self.pages.is_empty() {
+            self.preview_rasters
+                .insert(draft, (fingerprint, self.pages.clone()));
+        }
+    }
+
+    fn raster_page(&self, index: usize) -> Option<PageImage> {
+        let (width, height, rgba) = self.preview.borrow().page_rgba(index)?;
+        let frame = self.preview.borrow().page_frames().get(index).copied();
+        let pixels = Pixels::new();
+        pixels.set(width, height, rgba);
+        let (width, height) = frame.map_or((width as f32, height as f32), |(_, _, w, h)| (w, h));
+        Some(PageImage {
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    fn raster_one_pending(&mut self) -> bool {
+        let Some(index) = self.raster_todo.first().copied() else {
+            return false;
+        };
+        self.raster_todo.remove(0);
+        let Some(image) = self.raster_page(index) else {
+            return !self.raster_todo.is_empty();
+        };
+        if index < self.pages.len() {
+            self.pages[index] = image;
+        }
+        if self.raster_todo.is_empty() {
+            let draft = self.doc().draft_id.clone();
+            self.preview_rasters
+                .insert(draft, (self.raster_fingerprint, self.pages.clone()));
+        }
+        true
     }
 
     /// Changes when the compiled page bytes change, even within one generation.
@@ -1743,6 +1907,7 @@ impl App {
     fn apply_note(&mut self, note: Note, tx: &mut Tx) -> bool {
         match note {
             Note::Compiled(Ok(event)) => {
+                self.preview_busy = false;
                 self.compile_error = None;
                 self.doc_mut().preview.apply_compile(event);
                 let caret = self.doc().session.selection().caret_offset();
@@ -1753,8 +1918,25 @@ impl App {
                 true
             }
             Note::Compiled(Err(error)) => {
+                self.preview_busy = false;
                 self.compile_error = Some(error);
                 true
+            }
+            Note::Structure {
+                draft_id,
+                version,
+                index,
+            } => {
+                if self.doc().draft_id != draft_id || version != self.doc().session.version() {
+                    return false;
+                }
+                if self.doc().structure == index {
+                    return false;
+                }
+                self.doc_mut().structure = index;
+                // The outline is the only surface that reads this. A closed
+                // drawer does not need a frame.
+                self.drawer == Some(Drawer::Outline)
             }
             Note::Saved(Ok(Some(path))) => {
                 if path.extension().and_then(|ext| ext.to_str()) == Some("pdf") {

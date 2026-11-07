@@ -18,6 +18,15 @@ struct PageSurface {
 
 type PageBytes = (u32, u32, Arc<[u8]>, Option<Arc<[u8]>>);
 
+fn same_pages(have: &[PageSurface], next: &[PageBytes]) -> bool {
+    have.len() == next.len()
+        && have.iter().zip(next).all(|(page, (w, h, png, svg))| {
+            page.size == (*w as f32, *h as f32)
+                && Arc::ptr_eq(&page.png, png)
+                && page.svg.as_ref().map(Arc::as_ptr) == svg.as_ref().map(Arc::as_ptr)
+        })
+}
+
 pub struct PreviewModel {
     generation: u64,
     pages: Vec<PageSurface>,
@@ -53,7 +62,10 @@ impl PreviewModel {
         highlight: Option<SourceRegion>,
         follow: FollowMode,
     ) {
-        if self.generation != generation {
+        // A progressive compile publishes page 1, then the full set, under one
+        // generation. Replacing only when the generation changes kept the preview
+        // on that first page (`1 / 2` in the header, one sheet on screen).
+        if self.generation != generation || !same_pages(&self.pages, pages) {
             self.generation = generation;
             self.pages = pages
                 .iter()
@@ -365,6 +377,19 @@ mod tests {
             Arc::from(png),
             svg.map(Arc::<[u8]>::from),
         )
+    }
+
+    #[test]
+    fn a_later_page_set_with_the_same_generation_replaces_the_first() {
+        let mut preview = PreviewModel::new();
+        let first = page(100.0, 140.0, None, b"one");
+        preview.set_pages(4, std::slice::from_ref(&first), &[], None, FollowMode::Live);
+        assert_eq!(preview.page_count(), 1);
+        let second = page(100.0, 140.0, None, b"two");
+        preview.set_pages(4, &[first.clone(), second], &[], None, FollowMode::Live);
+        assert_eq!(preview.page_count(), 2);
+        let (_, _, origins) = preview.layout_metrics();
+        assert!(origins[1].1 > origins[0].1);
     }
 
     #[test]

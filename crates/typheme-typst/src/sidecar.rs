@@ -107,6 +107,55 @@ impl SidecarBackend {
         Ok(())
     }
 
+    /// Wait until the first page file exists and its byte length has settled.
+    /// Later pages are left for the full compile so a long document can show
+    /// page 1 without waiting for the rest.
+    fn wait_for_first_page(
+        &mut self,
+        deadline_in: Duration,
+    ) -> Result<Vec<PagePixmap>, TypstError> {
+        let deadline = Instant::now() + deadline_in;
+        let mut last_len = 0usize;
+        let mut stable_since = None::<Instant>;
+        loop {
+            if let Some(child) = &mut self.watcher
+                && let Some(status) = child.try_wait()?
+            {
+                self.watcher = None;
+                return Err(TypstError::Process(format!(
+                    "Typst watch exited unexpectedly with {status}"
+                )));
+            }
+            let pages = read_pages(&self.root)?;
+            let len = pages
+                .first()
+                .map(|page| {
+                    page.svg
+                        .as_ref()
+                        .map(|svg| svg.len())
+                        .unwrap_or(page.png.len())
+                })
+                .unwrap_or(0);
+            if len > 32 {
+                if len == last_len {
+                    let since = stable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(30) {
+                        return Ok(vec![pages.into_iter().next().expect("first page")]);
+                    }
+                } else {
+                    last_len = len;
+                    stable_since = None;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(TypstError::Process(format!(
+                    "Typst watch timed out waiting for the first page (saw {last_len} bytes)"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     /// Wait until at least `min_pages` exist and the count has been stable briefly.
     fn wait_for_min_pages(
         &mut self,
@@ -266,8 +315,10 @@ impl SidecarBackend {
         self.write_assets(&req.assets)?;
         self.write_source(&req.source)?;
         self.ensure_watcher()?;
-        if let Ok(pages) =
-            self.wait_for_min_pages(1, Duration::from_millis(40), Duration::from_secs(12))
+        // Publish page 1 as soon as its file stops growing. Waiting for the
+        // page *count* to settle held a long document on "Compiling preview…"
+        // until Typst had written every page.
+        if let Ok(pages) = self.wait_for_first_page(Duration::from_secs(8))
             && !pages.is_empty()
         {
             let source_regions = approximate_source_regions(&req.source, &pages);
@@ -518,6 +569,34 @@ mod tests {
                 .iter()
                 .all(|page| page.svg.as_ref().is_some_and(|svg| !svg.is_empty())),
             "every page should carry non-empty SVG"
+        );
+    }
+
+    #[test]
+    fn first_page_arrives_before_the_pagebreak_set() {
+        let Some(path) = super::super::toolchain::path_candidates()
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let toolchain = probe(path, ToolchainSource::Path).expect("probe Typst");
+        let mut backend = SidecarBackend::new(toolchain).expect("sidecar");
+        let mut partial_pages = 0usize;
+        let preview = backend
+            .compile_preview_progressive(
+                CompileReq {
+                    source: "Hello\n#pagebreak()\nWorld\n".into(),
+                    generation: 3,
+                    assets: Vec::new(),
+                },
+                |event| partial_pages = event.pages.len(),
+            )
+            .expect("two pages");
+        assert_eq!(preview.pages.len(), 2, "#pagebreak() must yield two pages");
+        assert_eq!(
+            partial_pages, 1,
+            "the first page must be published before the rest of the document"
         );
     }
 }

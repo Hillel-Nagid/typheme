@@ -237,6 +237,62 @@ impl Session {
     }
 
     pub fn insert(&mut self, text: &str) -> Vec<Edit> {
+        if self.occurrence_extras.is_empty() {
+            return self.insert_primary(text);
+        }
+        let primary = self.selection.range();
+        let mut targets = self.occurrence_extras.clone();
+        if !targets.contains(&primary) {
+            targets.push(primary.clone());
+        }
+        if text.is_empty() && targets.iter().all(|range| range.start == range.end) {
+            return Vec::new();
+        }
+        self.record_history();
+        targets.sort_by_key(|range| std::cmp::Reverse(range.start));
+        targets.dedup();
+        let inserted = text.chars().count();
+        let mut edits = Vec::new();
+        let mut carets = Vec::new();
+        for range in targets {
+            let is_primary = range == primary;
+            let start = range.start.min(self.buffer.len_chars());
+            let end = range.end.min(self.buffer.len_chars()).max(start);
+            if start < end {
+                let deleted = self.buffer.slice(start..end);
+                self.buffer.delete(start..end);
+                edits.push(Edit::Delete {
+                    offset: start,
+                    text: deleted,
+                });
+            }
+            if !text.is_empty() {
+                self.buffer.insert(start, text);
+                edits.push(Edit::Insert {
+                    offset: start,
+                    text: text.to_string(),
+                });
+            }
+            carets.push((is_primary, start + inserted));
+        }
+        let mut extras = Vec::new();
+        let mut primary_caret = self.selection.caret_offset();
+        for (is_primary, caret) in carets {
+            if is_primary {
+                primary_caret = caret;
+            } else {
+                extras.push(caret..caret);
+            }
+        }
+        self.selection.collapse_to(primary_caret);
+        self.occurrence_extras = extras;
+        if !edits.is_empty() {
+            self.changed();
+        }
+        edits
+    }
+
+    fn insert_primary(&mut self, text: &str) -> Vec<Edit> {
         if text.is_empty() && !self.selection.has_range() {
             return Vec::new();
         }
@@ -614,5 +670,17 @@ mod tests {
         assert_eq!(session.selection().range(), 16..19);
         assert_eq!(session.occurrence_ranges().len(), 3);
         assert!(!session.select_next_occurrence());
+    }
+
+    #[test]
+    fn typing_replaces_every_ctrl_d_cursor() {
+        let mut session = Session::from_text("foo bar foo");
+        session.move_to(1, false);
+        assert!(session.select_next_occurrence());
+        assert!(session.select_next_occurrence());
+        session.insert("bar");
+        assert_eq!(session.buffer().as_text(), "bar bar bar");
+        session.insert("!");
+        assert_eq!(session.buffer().as_text(), "bar! bar bar!");
     }
 }

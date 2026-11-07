@@ -102,9 +102,10 @@ impl Document {
     }
 
     pub fn refresh_settings(&mut self) {
+        // The outline index is parsed off the UI thread. This stays on the key
+        // path and only reads the modeline.
         let text = self.session.buffer().as_text();
         self.settings = parse_modeline(&text);
-        self.structure = StructureIndex::parse(&text);
     }
 
     pub fn current_match(&self) -> Option<Range<usize>> {
