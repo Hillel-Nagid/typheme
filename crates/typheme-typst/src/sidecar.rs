@@ -448,6 +448,42 @@ mod tests {
     }
 
     #[test]
+    fn a_second_compile_keeps_hebrew_and_inline_math() {
+        let Some(path) = super::super::toolchain::path_candidates()
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let toolchain = probe(path, ToolchainSource::Path).expect("probe Typst");
+        let mut backend = SidecarBackend::new(toolchain).expect("sidecar");
+        let _ = backend
+            .compile_preview(CompileReq {
+                source: "Hello\n".into(),
+                generation: 1,
+                assets: Vec::new(),
+            })
+            .expect("first page");
+        let preview = backend
+            .compile_preview_progressive(
+                CompileReq {
+                    source: "Hello\nשלום מה קורה\n$ alpha times beta = gamma $\nשלום שוב\n".into(),
+                    generation: 2,
+                    assets: Vec::new(),
+                },
+                |_| {},
+            )
+            .expect("updated page");
+        let svg = preview.pages[0].svg.as_ref().expect("svg");
+        let text = std::str::from_utf8(svg).unwrap_or("");
+        let rows = text.matches("transform=\"matrix").count();
+        assert!(
+            rows >= 3,
+            "preview kept only the first line ({rows} positioned runs)"
+        );
+    }
+
+    #[test]
     fn multipage_preview_is_not_truncated_at_six() {
         let Some(path) = super::super::toolchain::path_candidates()
             .into_iter()

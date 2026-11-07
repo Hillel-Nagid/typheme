@@ -239,6 +239,8 @@ fn preview_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
     col()
         .min_h(0.0)
         .gap(8.0)
+        .on_wheel(|app: &mut App, wheel: rune::WheelEvent, _| app.preview_wheel(&wheel))
+        .on_magnify(|app: &mut App, magnify: rune::MagnifyEvent, _| app.preview_pinch(&magnify))
         .child(preview_header(app, kit, p))
         .child(
             col()

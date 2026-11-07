@@ -1546,6 +1546,32 @@ impl App {
         self.drawer = (self.drawer != Some(drawer)).then_some(drawer);
     }
 
+    pub fn preview_wheel(&mut self, wheel: &rune::WheelEvent) -> bool {
+        if !(wheel.mods.ctrl || wheel.mods.cmd) {
+            return false;
+        }
+        let factor = if wheel.dy > 0.0 {
+            1.1
+        } else if wheel.dy < 0.0 {
+            1.0 / 1.1
+        } else {
+            return true;
+        };
+        self.preview.borrow_mut().zoom_by(factor);
+        self.refresh_pages();
+        true
+    }
+
+    pub fn preview_pinch(&mut self, magnify: &rune::MagnifyEvent) -> bool {
+        let factor = (1.0 + magnify.delta).clamp(0.85, 1.15);
+        if (factor - 1.0).abs() < 0.001 {
+            return true;
+        }
+        self.preview.borrow_mut().zoom_by(factor);
+        self.refresh_pages();
+        true
+    }
+
     fn zoom_in(&mut self) {
         self.preview.borrow_mut().zoom_in();
         self.refresh_pages();
@@ -1682,7 +1708,12 @@ impl App {
     /// Changes when the compiled page bytes change, even within one generation.
     fn preview_fingerprint(&self) -> u64 {
         let preview = &self.doc().preview;
-        let mut hash = preview.generation.0 ^ ((preview.pages.len() as u64) << 32);
+        let zoom = self.preview.borrow().zoom_percent() as u64;
+        let scale = self.preview.borrow().device_scale_bits();
+        let mut hash = preview.generation.0
+            ^ ((preview.pages.len() as u64) << 32)
+            ^ zoom.wrapping_shl(16)
+            ^ scale;
         for page in &preview.pages {
             hash = hash
                 .wrapping_mul(0x9E37_79B1_85EB_CA87)

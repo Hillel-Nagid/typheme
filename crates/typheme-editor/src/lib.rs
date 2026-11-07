@@ -1,5 +1,6 @@
 //! Toolkit-agnostic editor controller.
 
+mod bracket_state;
 mod buffer;
 mod diagnostic;
 mod grapheme;

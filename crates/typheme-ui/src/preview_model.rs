@@ -102,6 +102,16 @@ impl PreviewModel {
         self.set_zoom(1.0);
     }
 
+    pub fn zoom_by(&mut self, factor: f32) {
+        if factor.is_finite() && factor > 0.0 {
+            self.set_zoom(self.zoom * factor);
+        }
+    }
+
+    pub fn device_scale_bits(&self) -> u64 {
+        self.device_scale.to_bits() as u64
+    }
+
     pub fn zoom_actual(&mut self) {
         let fit = self.fit_scale();
         if fit > 0.01 {
@@ -465,5 +475,31 @@ mod tests {
         let (w, h, rgba) = rasterize_svg(svg, 80, 120).expect("rasterize");
         assert_eq!((w, h), (80, 120));
         assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn zoom_rerasters_an_svg_page_instead_of_stretching_it() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="black"/></svg>"#;
+        let mut preview = PreviewModel::new();
+        preview.set_device_scale(2.0);
+        preview.set_viewport(0.0, 400.0, 400.0);
+        preview.set_pages(
+            1,
+            &[(80, 40, Arc::from([]), Some(Arc::from(&svg[..])))],
+            &[],
+            None,
+            FollowMode::Live,
+        );
+        let (width, _, _) = preview.page_rgba(0).expect("fit raster");
+        preview.zoom_by(2.0);
+        let (zoomed, _, pixels) = preview.page_rgba(0).expect("zoomed raster");
+        assert!(
+            zoomed > width,
+            "zooming must rasterize more pixels ({width} -> {zoomed}), not stretch the old buffer"
+        );
+        assert_eq!(
+            pixels.len(),
+            zoomed as usize * (pixels.len() / zoomed as usize)
+        );
     }
 }
