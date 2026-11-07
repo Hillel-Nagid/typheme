@@ -101,6 +101,7 @@ impl Document {
             .min(self.find.matches.len().saturating_sub(1));
     }
 
+    #[allow(dead_code)]
     pub fn refresh_settings(&mut self) {
         // The outline index is parsed off the UI thread. This stays on the key
         // path and only reads the modeline.
@@ -171,6 +172,7 @@ impl Document {
         };
     }
 
+    #[allow(dead_code)]
     pub fn draft_payload(&self) -> DraftPayload {
         DraftPayload {
             id: self.draft_id.clone(),

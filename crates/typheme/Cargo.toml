@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 png.workspace = true
+ropey = "1.6"
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune.workspace = true
 rune-kit.workspace = true

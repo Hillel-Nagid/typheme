@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rune::{Drag, FileDialogOptions, Key, KeyEvent, Phase, Pixels, TextEdit, Tx, Waker};
 use typheme_editor::{Caret, Completion, StructureIndex, VisualDirection};
+use typheme_preview::SourceRegion;
 use typheme_typst::{
     CompileReq, DiscoveryOptions, ExportReq, InProcessBackend, PreviewEvent, ProductionBackend,
     SidecarBackend, ToolchainSource, TypstBackend, TypstToolchain, discover, install_latest,
@@ -22,7 +23,7 @@ use typheme_ui::{
     Command, EditorSurface, Mode, Palette, PreviewModel, line_range_at, word_range_at,
 };
 
-use crate::document::{Document, SavePayload};
+use crate::document::{Document, DraftPayload, SavePayload};
 use crate::lsp::LspClient;
 use crate::prefs::{Preferences, resolve_dark, system_prefers_dark};
 use crate::prefs_window::{self, PrefsCommand, PrefsSnapshot};
@@ -52,7 +53,9 @@ pub struct App {
     backend: Arc<Mutex<ProductionBackend>>,
     pub typst_version: String,
     latest_generation: Arc<AtomicU64>,
-    lsp: Option<LspClient>,
+    lsp: Arc<Mutex<Option<LspClient>>>,
+    /// LSP, preview follow, and compile scheduling. The key handler only enqueues.
+    side: Arc<SideQueue>,
     lsp_starting: bool,
     pub lsp_pair: String,
     pub menu: Option<MenuId>,
@@ -82,13 +85,11 @@ pub struct App {
     raster_todo: Vec<usize>,
     raster_fingerprint: u64,
     bus: Bus,
-    spell_ticket: u64,
     last_title: String,
     /// Rasterized preview pages kept per draft so a tab switch does not redraw SVG.
     /// The fingerprint covers the page bytes, because a progressive compile
     /// publishes the same generation twice and the second result must replace the first.
     preview_rasters: HashMap<String, (u64, Vec<PageImage>)>,
-    save_versions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 #[derive(Clone)]
@@ -149,6 +150,16 @@ enum Note {
     #[cfg(windows)]
     PollOpen,
     LspReady(Result<LspClient, String>),
+    /// Caret follow computed off the UI thread.
+    Follow {
+        caret: usize,
+        page: u32,
+        highlight: SourceRegion,
+    },
+    Completions {
+        version: u64,
+        items: Vec<Completion>,
+    },
     ClearFlash,
     DirtyClose {
         tab: usize,
@@ -167,6 +178,42 @@ enum DirtyCloseChoice {
 struct Bus {
     notes: Arc<Mutex<Vec<Note>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+}
+
+struct SideJob {
+    rope: ropey::Rope,
+    version: u64,
+    caret: usize,
+    draft_id: String,
+    assets: Vec<typheme_typst::AssetFile>,
+    regions: Vec<SourceRegion>,
+    follow: bool,
+    page: u32,
+    highlight: Option<SourceRegion>,
+    spell: bool,
+    autosave: bool,
+    path: Option<PathBuf>,
+}
+
+struct SideQueue {
+    job: Mutex<Option<SideJob>>,
+    cv: Condvar,
+}
+
+impl SideQueue {
+    fn new() -> Self {
+        Self {
+            job: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: SideJob) {
+        if let Ok(mut slot) = self.job.lock() {
+            *slot = Some(job);
+            self.cv.notify_one();
+        }
+    }
 }
 
 impl Bus {
@@ -258,6 +305,19 @@ impl App {
             .as_ref()
             .map(|client| client.pair_identity.clone())
             .unwrap_or_else(|| "LSP unavailable".into());
+        let lsp = Arc::new(Mutex::new(lsp));
+        let backend = Arc::new(Mutex::new(backend));
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let side = Arc::new(SideQueue::new());
+        let save_versions = Arc::new(Mutex::new(HashMap::new()));
+        spawn_side_worker(
+            Arc::clone(&side),
+            Arc::clone(&lsp),
+            Arc::clone(&backend),
+            Arc::clone(&latest_generation),
+            Arc::clone(&save_versions),
+            bus.clone(),
+        );
         let mut app = Self {
             mode: Mode::Light,
             documents,
@@ -275,10 +335,11 @@ impl App {
             pre_focus_drawer: None,
             compile_error: None,
             export_path: None,
-            backend: Arc::new(Mutex::new(backend)),
+            backend,
             typst_version,
-            latest_generation: Arc::new(AtomicU64::new(0)),
+            latest_generation,
             lsp,
+            side,
             lsp_starting: false,
             lsp_pair,
             menu: None,
@@ -306,8 +367,6 @@ impl App {
             raster_todo: Vec::new(),
             raster_fingerprint: 0,
             bus,
-            spell_ticket: 0,
-            save_versions: Arc::new(Mutex::new(HashMap::new())),
             last_title: String::new(),
             preview_rasters: HashMap::new(),
         };
@@ -1130,32 +1189,39 @@ impl App {
     }
 
     fn after_edit(&mut self, tx: &mut Tx) {
-        // Modeline only. The outline walks the whole buffer and runs on the
-        // compile thread; doing it here made a large file miss the frame.
-        self.doc_mut().refresh_settings();
+        // Rope is already updated. Paint the glyphs, then hand LSP, preview
+        // follow, and compile scheduling to the side thread.
         self.sync_editor();
-        self.sync_lsp();
-        self.follow_preview();
         self.reveal_caret(tx);
-        self.schedule_compile(Duration::from_millis(40));
-        self.schedule_spell();
-        self.schedule_autosave();
-        let before = self.completions.clone();
-        self.refresh_completions();
-        let completions_changed = self.completions != before;
+        self.enqueue_side_work();
         let title = self.doc().title();
         let title_changed = self.last_title != title;
         if title_changed {
             self.last_title = title.clone();
             tx.set_title(title);
         }
-        // The glyph buffer updates on its own. Rebuilding the chrome on every
-        // character is what made typing hitch. The completion popup is chrome,
-        // so it is the one edit that still rebuilds the view.
         tx.instant();
-        if !title_changed && !completions_changed {
+        if !title_changed {
             tx.live_only();
         }
+    }
+
+    fn enqueue_side_work(&self) {
+        let doc = self.doc();
+        self.side.push(SideJob {
+            rope: doc.session.buffer().clone_rope(),
+            version: doc.session.version(),
+            caret: doc.session.selection().caret_offset(),
+            draft_id: doc.draft_id.clone(),
+            assets: doc.assets.clone(),
+            regions: doc.preview.source_regions().to_vec(),
+            follow: self.preferences.follow_caret && !doc.preview.mode.is_frozen(),
+            page: doc.preview.page,
+            highlight: doc.preview.highlight,
+            spell: self.preferences.spellcheck,
+            autosave: self.preferences.autosave && doc.session.buffer().is_dirty(),
+            path: doc.path.clone(),
+        });
     }
 
     fn sync_editor(&self) {
@@ -1213,12 +1279,15 @@ impl App {
     fn sync_lsp(&mut self) {
         let text = self.doc().session.buffer().as_text();
         let version = self.doc().session.version();
-        if let Some(client) = self.lsp.as_mut()
+        if let Ok(mut lsp) = self.lsp.lock()
+            && let Some(client) = lsp.as_mut()
             && client.sync_document(&text, version).is_ok()
         {
             return;
         }
-        self.lsp = None;
+        if let Ok(mut lsp) = self.lsp.lock() {
+            *lsp = None;
+        }
         if self.lsp_starting {
             return;
         }
@@ -1250,121 +1319,16 @@ impl App {
         self.preview_busy = true;
         let generation = self.doc_mut().preview.request_compile().0;
         self.latest_generation.store(generation, Ordering::Release);
-        let source = self.doc().session.buffer().as_text();
-        let assets = self.doc().assets.clone();
-        let backend = Arc::clone(&self.backend);
-        let latest = Arc::clone(&self.latest_generation);
-        let bus = self.bus.clone();
-        let draft_id = self.doc().draft_id.clone();
-        let version = self.doc().session.version();
-        std::thread::spawn(move || {
-            let index = StructureIndex::parse(&source);
-            bus.push(Note::Structure {
-                draft_id,
-                version,
-                index,
-            });
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            if latest.load(Ordering::Acquire) != generation {
-                return;
-            }
-            let partial_bus = bus.clone();
-            let result = backend
-                .lock()
-                .map_err(|_| "Typst backend lock was poisoned".to_owned())
-                .and_then(|mut guard| {
-                    guard
-                        .compile_preview_progressive(
-                            CompileReq {
-                                source,
-                                generation,
-                                assets,
-                            },
-                            |partial| {
-                                if latest.load(Ordering::Acquire) == generation {
-                                    partial_bus.push(Note::Compiled(Ok(partial)));
-                                }
-                            },
-                        )
-                        .map_err(|error| error.to_string())
-                });
-            if latest.load(Ordering::Acquire) == generation {
-                bus.push(Note::Compiled(result));
-            }
-        });
-    }
-
-    fn schedule_spell(&mut self) {
-        if !self.preferences.spellcheck {
-            self.doc_mut().spelling.clear();
-            return;
-        }
-        self.spell_ticket = self.spell_ticket.wrapping_add(1);
-        let ticket = self.spell_ticket;
-        let draft_id = self.doc().draft_id.clone();
-        let version = self.doc().session.version();
-        let text = self.doc().session.buffer().as_text();
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(280));
-            let issues = typheme_editor::spellcheck(&text).1;
-            let _ = ticket;
-            bus.push(Note::Spell {
-                draft_id,
-                version,
-                issues,
-            });
-        });
-    }
-
-    fn schedule_autosave(&self) {
-        if !self.preferences.autosave || !self.doc().session.buffer().is_dirty() {
-            return;
-        }
-        let version = self.doc().session.version();
-        let draft_id = self.doc().draft_id.clone();
-        if let Ok(mut latest) = self.save_versions.lock() {
-            latest.insert(draft_id.clone(), version);
-        }
-        let versions = Arc::clone(&self.save_versions);
-        let bus = self.bus.clone();
-        let current = move || {
-            autosave_version_is_current(
-                versions
-                    .lock()
-                    .ok()
-                    .and_then(|latest| latest.get(&draft_id).copied()),
-                version,
-            )
-        };
-        if let Some(path) = self.doc().path.clone() {
-            let text = self.doc().session.buffer().as_text();
-            let assets = self.doc().assets.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
-                if !current() {
-                    return;
-                }
-                let result = SavePayload { path, text, assets }
-                    .write()
-                    .map_err(|error| error.to_string());
-                bus.push(Note::Autosaved { result, version });
-            });
-            return;
-        }
-        let payload = self.doc().draft_payload();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            if !current() {
-                return;
-            }
-            let result = payload
-                .write()
-                .map(|_| PathBuf::new())
-                .map_err(|error| error.to_string());
-            bus.push(Note::Autosaved { result, version });
+        launch_compile(CompileLaunch {
+            generation,
+            source: self.doc().session.buffer().as_text(),
+            assets: self.doc().assets.clone(),
+            draft_id: self.doc().draft_id.clone(),
+            version: self.doc().session.version(),
+            backend: Arc::clone(&self.backend),
+            latest: Arc::clone(&self.latest_generation),
+            bus: self.bus.clone(),
+            delay,
         });
     }
 
@@ -2047,13 +2011,47 @@ impl App {
                         let version = self.doc().session.version();
                         let _ = client.sync_document(&text, version);
                         self.lsp_pair = client.pair_identity.clone();
-                        self.lsp = Some(client);
+                        if let Ok(mut lsp) = self.lsp.lock() {
+                            *lsp = Some(client);
+                        }
                     }
                     Err(_) => {
-                        self.lsp = None;
+                        if let Ok(mut lsp) = self.lsp.lock() {
+                            *lsp = None;
+                        }
                         self.lsp_pair = "LSP unavailable".into();
                     }
                 }
+                true
+            }
+            Note::Follow {
+                caret,
+                page,
+                highlight,
+            } => {
+                if self.doc().session.selection().caret_offset() != caret
+                    || self.doc().preview.mode.is_frozen()
+                    || !self.preferences.follow_caret
+                {
+                    return false;
+                }
+                let changed = self.doc().preview.page != page
+                    || self.doc().preview.highlight != Some(highlight);
+                if !changed {
+                    return false;
+                }
+                self.doc_mut().preview.page = page;
+                self.doc_mut().preview.highlight = Some(highlight);
+                self.push_preview_model();
+                self.reveal_preview(tx);
+                true
+            }
+            Note::Completions { version, items } => {
+                if version != self.doc().session.version() || items == self.completions {
+                    return false;
+                }
+                self.completions = items;
+                self.completion_index = 0;
                 true
             }
             Note::PollLsp => self.poll_lsp(),
@@ -2083,14 +2081,19 @@ impl App {
     }
 
     fn poll_lsp(&mut self) -> bool {
-        let Some(client) = &self.lsp else {
-            return false;
+        let diagnostics = {
+            let Ok(lsp) = self.lsp.lock() else {
+                return false;
+            };
+            let Some(client) = lsp.as_ref() else {
+                return false;
+            };
+            let Some(found) = client.diagnostics(&self.doc().session.buffer().as_text()) else {
+                return false;
+            };
+            found
         };
-        let Some((version, diagnostics)) =
-            client.diagnostics(&self.doc().session.buffer().as_text())
-        else {
-            return false;
-        };
+        let (version, diagnostics) = diagnostics;
         if self.doc_mut().session.set_diagnostics(version, diagnostics) {
             self.sync_editor();
             true
@@ -2114,18 +2117,20 @@ impl App {
     fn apply_toolchain(&mut self, toolchain: TypstToolchain) {
         self.typst_version = toolchain.version.clone();
         let notify = self.bus.clone();
-        self.lsp = LspClient::start_watching(
+        let started = LspClient::start_watching(
             std::env::current_exe().unwrap_or(toolchain.executable.clone()),
             &toolchain.executable,
             &toolchain.version,
             move || notify.push(Note::PollLsp),
         )
         .ok();
-        self.lsp_pair = self
-            .lsp
+        self.lsp_pair = started
             .as_ref()
             .map(|client| client.pair_identity.clone())
             .unwrap_or_else(|| "LSP unavailable".into());
+        if let Ok(mut lsp) = self.lsp.lock() {
+            *lsp = started;
+        }
         match SidecarBackend::new(toolchain) {
             Ok(sidecar) => {
                 self.backend = Arc::new(Mutex::new(ProductionBackend::Sidecar(sidecar)));
@@ -2150,6 +2155,203 @@ impl App {
     fn doc_mut(&mut self) -> &mut Document {
         &mut self.documents[self.active]
     }
+}
+
+fn spawn_side_worker(
+    side: Arc<SideQueue>,
+    lsp: Arc<Mutex<Option<LspClient>>>,
+    backend: Arc<Mutex<ProductionBackend>>,
+    latest: Arc<AtomicU64>,
+    save_versions: Arc<Mutex<HashMap<String, u64>>>,
+    bus: Bus,
+) {
+    std::thread::spawn(move || {
+        loop {
+            {
+                let Ok(slot) = side.job.lock() else {
+                    return;
+                };
+                let mut slot = slot;
+                while slot.is_none() {
+                    let Ok(next) = side.cv.wait(slot) else {
+                        return;
+                    };
+                    slot = next;
+                }
+            }
+            // Collapse a burst onto the newest key, off the UI thread.
+            std::thread::sleep(Duration::from_millis(40));
+            let Some(job) = side.job.lock().ok().and_then(|mut slot| slot.take()) else {
+                continue;
+            };
+            let text = job.rope.to_string();
+            if let Ok(mut lsp) = lsp.lock()
+                && let Some(client) = lsp.as_mut()
+            {
+                let _ = client.sync_document(&text, job.version);
+            }
+            if job.follow
+                && let Some((page, highlight)) =
+                    typheme_preview::PreviewState::caret_target(&job.regions, job.caret)
+                && (page != job.page || Some(highlight) != job.highlight)
+            {
+                bus.push(Note::Follow {
+                    caret: job.caret,
+                    page,
+                    highlight,
+                });
+            }
+            let items = typheme_editor::completions(&text, job.caret);
+            bus.push(Note::Completions {
+                version: job.version,
+                items,
+            });
+            if job.spell {
+                let draft_id = job.draft_id.clone();
+                let version = job.version;
+                let spell_text = text.clone();
+                let spell_bus = bus.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(280));
+                    let issues = typheme_editor::spellcheck(&spell_text).1;
+                    spell_bus.push(Note::Spell {
+                        draft_id,
+                        version,
+                        issues,
+                    });
+                });
+            }
+            if job.autosave {
+                if let Ok(mut versions) = save_versions.lock() {
+                    versions.insert(job.draft_id.clone(), job.version);
+                }
+                let version = job.version;
+                let draft_id = job.draft_id.clone();
+                let versions = Arc::clone(&save_versions);
+                let save_bus = bus.clone();
+                let save_text = text.clone();
+                let save_assets = job.assets.clone();
+                let save_path = job.path.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let current = save_versions_current(&versions, &draft_id, version);
+                    if !current {
+                        return;
+                    }
+                    if let Some(path) = save_path {
+                        let result = SavePayload {
+                            path,
+                            text: save_text,
+                            assets: save_assets,
+                        }
+                        .write()
+                        .map_err(|error| error.to_string());
+                        save_bus.push(Note::Autosaved { result, version });
+                    } else {
+                        let result = DraftPayload {
+                            id: draft_id,
+                            path: None,
+                            text: save_text,
+                            assets: save_assets,
+                        }
+                        .write()
+                        .map(|_| PathBuf::new())
+                        .map_err(|error| error.to_string());
+                        save_bus.push(Note::Autosaved { result, version });
+                    }
+                });
+            }
+            let generation = latest.fetch_add(1, Ordering::AcqRel) + 1;
+            launch_compile(CompileLaunch {
+                generation,
+                source: text,
+                assets: job.assets,
+                draft_id: job.draft_id,
+                version: job.version,
+                backend: Arc::clone(&backend),
+                latest: Arc::clone(&latest),
+                bus: bus.clone(),
+                delay: Duration::ZERO,
+            });
+        }
+    });
+}
+
+fn save_versions_current(
+    versions: &Mutex<HashMap<String, u64>>,
+    draft_id: &str,
+    version: u64,
+) -> bool {
+    autosave_version_is_current(
+        versions
+            .lock()
+            .ok()
+            .and_then(|latest| latest.get(draft_id).copied()),
+        version,
+    )
+}
+
+struct CompileLaunch {
+    generation: u64,
+    source: String,
+    assets: Vec<typheme_typst::AssetFile>,
+    draft_id: String,
+    version: u64,
+    backend: Arc<Mutex<ProductionBackend>>,
+    latest: Arc<AtomicU64>,
+    bus: Bus,
+    delay: Duration,
+}
+
+fn launch_compile(job: CompileLaunch) {
+    let CompileLaunch {
+        generation,
+        source,
+        assets,
+        draft_id,
+        version,
+        backend,
+        latest,
+        bus,
+        delay,
+    } = job;
+    std::thread::spawn(move || {
+        let index = StructureIndex::parse(&source);
+        bus.push(Note::Structure {
+            draft_id,
+            version,
+            index,
+        });
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if latest.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let partial_bus = bus.clone();
+        let result = backend
+            .lock()
+            .map_err(|_| "Typst backend lock was poisoned".to_owned())
+            .and_then(|mut guard| {
+                guard
+                    .compile_preview_progressive(
+                        CompileReq {
+                            source,
+                            generation,
+                            assets,
+                        },
+                        |partial| {
+                            if latest.load(Ordering::Acquire) == generation {
+                                partial_bus.push(Note::Compiled(Ok(partial)));
+                            }
+                        },
+                    )
+                    .map_err(|error| error.to_string())
+            });
+        if latest.load(Ordering::Acquire) == generation {
+            bus.push(Note::Compiled(result));
+        }
+    });
 }
 
 fn command_char(event: &KeyEvent) -> Option<char> {

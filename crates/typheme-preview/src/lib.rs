@@ -93,6 +93,12 @@ impl PreviewState {
         true
     }
 
+    /// Page and highlight for `offset`, without touching the live preview.
+    pub fn caret_target(regions: &[SourceRegion], offset: usize) -> Option<(u32, SourceRegion)> {
+        let region = nearest_region(regions, offset)?;
+        Some((region.page as u32 + 1, region))
+    }
+
     pub fn follow_caret(&mut self, offset: usize) {
         if self.mode.is_frozen() {
             return;
