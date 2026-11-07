@@ -560,7 +560,9 @@ pub(crate) fn blit_rect(pixels: &mut [u8], canvas: [u32; 2], rect: [i32; 4], col
 impl RasterPixmap {
     pub fn ink_count(&self, min_alpha: u8) -> usize {
         self.pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] >= min_alpha)
             .count()
     }
@@ -606,7 +608,7 @@ impl RasterPixmap {
         use std::io::Write;
         let mut out = Vec::with_capacity(self.pixels.len() / 4 * 3 + 64);
         out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
-        for px in self.pixels.chunks_exact(4) {
+        for px in self.pixels.as_chunks::<4>().0 {
             let a = f32::from(px[3]) / 255.0;
             // Composite onto paper so empty cells stay readable.
             let r = (f32::from(px[0]) * a + 247.0 * (1.0 - a)) as u8;
@@ -1355,9 +1357,6 @@ mod tests {
         let _ = engine.caret_rect(frame, Caret::new(400, crate::selection::Affinity::After));
         let _ = engine.rasterize_window(frame, 0.0, 800.0, [28, 25, 23, 255]);
         let elapsed = started.elapsed();
-        assert!(
-            elapsed.as_millis() < 50,
-            "nav+paint took {elapsed:?}"
-        );
+        assert!(elapsed.as_millis() < 50, "nav+paint took {elapsed:?}");
     }
 }

@@ -1,10 +1,12 @@
 //! Toolkit-agnostic editor controller.
 
+mod bracket_state;
 mod buffer;
 mod diagnostic;
 mod grapheme;
 mod layout;
 mod modeline;
+mod pairs;
 mod search;
 mod selection;
 mod session;
@@ -20,6 +22,7 @@ pub use layout::{
     ShapedLine, SourceLineSpan, TextRect, VisualDirection,
 };
 pub use modeline::{DocumentSettings, TextDirection, parse_modeline};
+pub use pairs::{PairAction, pair_action};
 pub use selection::{Affinity, Caret, Selection};
 pub use session::{Edit, Session};
 pub use structure::{Heading, Label, Reference, StructureIndex};

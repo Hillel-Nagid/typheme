@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use typheme_editor::{
-    DocumentSettings, Session, SpellingIssue, StructureIndex, parse_modeline,
-};
+use typheme_editor::{DocumentSettings, Session, SpellingIssue, StructureIndex, parse_modeline};
 use typheme_preview::PreviewState;
 use typheme_typst::AssetFile;
 
@@ -150,7 +148,8 @@ impl Document {
         }
         // Replace the exact matched span — avoid selection round-trips that can
         // leave stray characters when caret affinity / extras disagree.
-        self.session.replace_range(range.start, range.end, replacement);
+        self.session
+            .replace_range(range.start, range.end, replacement);
         let query = self.find.query.clone();
         self.update_find(query);
         true
@@ -370,7 +369,10 @@ mod tests {
         document.update_find("Section 3".into());
         document.find.replacement = "Section Three".into();
         assert!(document.replace_current("Section Three"));
-        assert_eq!(document.session.buffer().as_text(), "= Section Three\nbody\n");
+        assert_eq!(
+            document.session.buffer().as_text(),
+            "= Section Three\nbody\n"
+        );
     }
 
     #[test]

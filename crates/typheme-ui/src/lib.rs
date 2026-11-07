@@ -1,23 +1,17 @@
-pub mod chrome;
-pub mod editor_canvas;
-pub mod preview_canvas;
-pub mod theme;
+//! Rune presentation for Typheme.
+//!
+//! The editor engine (ropey + cosmic-text BiDi) stays in `typheme-editor`. This
+//! crate turns that raster, and the preview page model, into something a Rune
+//! view can paint.
+
+pub mod commands;
+pub mod editor_surface;
+pub mod preview_model;
 pub mod tokens;
 
-#[derive(Debug, Clone)]
-pub enum Message {
-    Chrome(chrome::Message),
-    Editor(editor_canvas::Message),
-    Preview(preview_canvas::Message),
-}
-
-pub use chrome::{
-    Action as ChromeAction, Chrome, DiagRow, DrawerMode, MenuId, Message as ChromeMessage,
-    TypstUpdateUi, find_bar, first_command, preferences_window, view as chrome_view,
+pub use commands::{Command, first_command, matching_commands};
+pub use editor_surface::{
+    EditorSurface, gutter_width_for_lines, line_range_at, scroll_offset_for_rect, word_range_at,
 };
-pub use editor_canvas::{
-    EDITOR_SCROLL_ID, EditorCanvas, Message as EditorMessage, scroll_offset_for_rect,
-};
-pub use preview_canvas::{Message as PreviewMessage, PREVIEW_SCROLL_ID, PreviewCanvas};
-pub use theme::iced_theme;
+pub use preview_model::PreviewModel;
 pub use tokens::{Mode, PANE_MIN, Palette, SPACE_WINDOW_INSET};

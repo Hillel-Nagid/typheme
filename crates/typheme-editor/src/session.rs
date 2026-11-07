@@ -87,6 +87,9 @@ impl Session {
         if version < self.diagnostic_version || version < self.version {
             return false;
         }
+        if version == self.diagnostic_version && self.diagnostics == diagnostics {
+            return false;
+        }
         self.diagnostic_version = version;
         self.diagnostics = diagnostics;
         true
@@ -533,6 +536,10 @@ mod tests {
         ));
         assert!(session.diagnostics().is_empty());
         assert!(session.set_diagnostics(session.version(), Vec::new()));
+        assert!(
+            !session.set_diagnostics(session.version(), Vec::new()),
+            "an unchanged diagnostic snapshot must not repaint"
+        );
     }
 
     #[test]

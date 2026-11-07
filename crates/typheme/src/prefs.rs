@@ -100,34 +100,6 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PreferencesDialog {
-    pub open: bool,
-    pub section: PrefsSection,
-    pub draft: Preferences,
-    pub font_size_text: String,
-}
-
-impl Default for PreferencesDialog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            section: PrefsSection::Editor,
-            draft: Preferences::default(),
-            font_size_text: "15".into(),
-        }
-    }
-}
-
-impl PreferencesDialog {
-    pub fn open_with(&mut self, current: &Preferences) {
-        self.open = true;
-        self.section = PrefsSection::Editor;
-        self.draft = current.clone();
-        self.font_size_text = format!("{}", current.editor_font_size as u32);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

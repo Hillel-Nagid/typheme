@@ -7,16 +7,19 @@ authors.workspace = true
 rust-version.workspace = true
 description = "A native Typst writing app — bilingual-first, writing over IDE chrome."
 
+[lib]
+name = "typheme"
+path = "src/lsp_export.rs"
+
 [[bin]]
 name = "typheme"
 path = "src/main.rs"
 
 [dependencies]
-iced.workspace = true
-tokio.workspace = true
-arboard.workspace = true
 png.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
+rune.workspace = true
+rune-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
