@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 png.workspace = true
+rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune.workspace = true
 serde.workspace = true
 serde_json.workspace = true

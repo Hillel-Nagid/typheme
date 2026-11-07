@@ -23,7 +23,8 @@ use typheme_ui::{
 
 use crate::document::{Document, SavePayload};
 use crate::lsp::LspClient;
-use crate::prefs::{Preferences, PreferencesDialog, ThemePreference};
+use crate::prefs::{Preferences, ThemePreference};
+use crate::prefs_window::{self, PrefsCommand, PrefsSnapshot};
 use crate::shell;
 
 pub const SAMPLE_TEXT: &str = include_str!("../../../samples/bilingual-article.typ");
@@ -61,7 +62,6 @@ pub struct App {
     drawer_origin: f32,
     diag_origin: f32,
     pub preferences: Preferences,
-    pub preferences_dialog: PreferencesDialog,
     pub typst_update: UpdateState,
     pub pending_close: Option<usize>,
     pub find_query: TextEdit,
@@ -69,8 +69,6 @@ pub struct App {
     pub command_query: TextEdit,
     pub symbol_query: TextEdit,
     pub diag_filter: TextEdit,
-    pub prefs_font_size: TextEdit,
-    pub prefs_typst_path: TextEdit,
     preview_nav_lock: bool,
     bus: Bus,
     spell_ticket: u64,
@@ -128,6 +126,17 @@ enum Note {
     PollLsp,
     PollOpen,
     ClearFlash,
+    DirtyClose {
+        tab: usize,
+        choice: DirtyCloseChoice,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyCloseChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 #[derive(Clone)]
@@ -250,7 +259,6 @@ impl App {
             drawer_origin: 220.0,
             diag_origin: 220.0,
             preferences: Preferences::default(),
-            preferences_dialog: PreferencesDialog::default(),
             typst_update: UpdateState::Idle,
             pending_close: None,
             find_query: TextEdit::new(""),
@@ -258,8 +266,6 @@ impl App {
             command_query: TextEdit::new(""),
             symbol_query: TextEdit::new(""),
             diag_filter: TextEdit::new(""),
-            prefs_font_size: TextEdit::new("15"),
-            prefs_typst_path: TextEdit::new(""),
             preview_nav_lock: false,
             bus: Bus::new(),
             spell_ticket: 0,
@@ -306,6 +312,9 @@ impl App {
         let mut changed = false;
         for note in self.bus.take() {
             changed |= self.apply_note(note, tx);
+        }
+        for command in prefs_window::take_prefs_commands() {
+            changed |= self.apply_prefs_command(command, tx);
         }
         let offset = self.preview.borrow().scroll_y();
         let page = self.preview.borrow().active_page_for_offset(offset);
@@ -447,8 +456,6 @@ impl App {
             Command::ToggleDiagnostics => self.diagnostics_open = !self.diagnostics_open,
             Command::ToggleLineNumbers => {
                 self.preferences.show_line_numbers = !self.preferences.show_line_numbers;
-                self.preferences_dialog.draft.show_line_numbers =
-                    self.preferences.show_line_numbers;
                 self.editor
                     .set_show_line_numbers(self.preferences.show_line_numbers);
             }
@@ -589,23 +596,6 @@ impl App {
         self.insert(symbol, tx);
     }
 
-    pub fn close_prefs(&mut self) {
-        self.preferences_dialog.open = false;
-    }
-
-    pub fn apply_prefs(&mut self) {
-        self.preferences_dialog.draft.editor_font_size = self
-            .prefs_font_size
-            .text
-            .parse()
-            .unwrap_or(self.preferences_dialog.draft.editor_font_size)
-            .clamp(10.0, 28.0);
-        self.preferences_dialog.draft.typst_path_override = self.prefs_typst_path.text.clone();
-        self.preferences = self.preferences_dialog.draft.clone();
-        self.apply_preferences();
-        self.preferences_dialog.open = false;
-    }
-
     pub fn choose_toolchain(&mut self, tx: &mut Tx) {
         self.menu = None;
         let options = FileDialogOptions {
@@ -636,6 +626,7 @@ impl App {
             return;
         }
         self.typst_update = UpdateState::Checking;
+        self.mirror_prefs_status();
         let current = self.typst_version.clone();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
@@ -649,27 +640,6 @@ impl App {
         });
     }
 
-    pub fn discard_close(&mut self) {
-        if let Some(index) = self.pending_close.take() {
-            self.finish_close(index);
-        }
-    }
-
-    pub fn cancel_close(&mut self) {
-        self.pending_close = None;
-    }
-
-    pub fn save_and_close(&mut self, tx: &mut Tx) {
-        let Some(index) = self.pending_close else {
-            return;
-        };
-        if index != self.active {
-            self.select_document(index);
-        }
-        let force = self.doc().path.is_none();
-        self.save_dialog(force, tx);
-    }
-
     fn handle_global(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let shift = event.mods.shift;
         let alt = event.mods.alt;
@@ -677,10 +647,6 @@ impl App {
             if self.doc().find.open {
                 self.doc_mut().find.open = false;
                 self.sync_editor();
-                return true;
-            }
-            if self.preferences_dialog.open {
-                self.preferences_dialog.open = false;
                 return true;
             }
             if self.command_palette {
@@ -694,10 +660,6 @@ impl App {
             }
             if self.focus_mode {
                 self.toggle_focus();
-                return true;
-            }
-            if self.pending_close.is_some() {
-                self.pending_close = None;
                 return true;
             }
         }
@@ -790,7 +752,7 @@ impl App {
     }
 
     fn handle_editor_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.command_palette || self.preferences_dialog.open || self.pending_close.is_some() {
+        if self.command_palette || self.pending_close.is_some() {
             return false;
         }
         let shift = event.mods.shift;
@@ -1315,11 +1277,30 @@ impl App {
         if index >= self.documents.len() {
             return;
         }
-        if self.documents[index].session.buffer().is_dirty() {
-            self.pending_close = Some(index);
+        if !self.documents[index].session.buffer().is_dirty() {
+            self.finish_close(index);
             return;
         }
-        self.finish_close(index);
+        let name = self.documents[index]
+            .path
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled.typ")
+            .to_owned();
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let result = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Typheme")
+                .set_description(format!("Do you want to save changes to {name}?"))
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            bus.push(Note::DirtyClose {
+                tab: index,
+                choice: map_dirty_close(result),
+            });
+        });
     }
 
     fn finish_close(&mut self, index: usize) {
@@ -1380,11 +1361,57 @@ impl App {
 
     fn open_preferences(&mut self) {
         self.menu = None;
-        self.preferences_dialog.open_with(&self.preferences);
-        self.prefs_font_size
-            .replace_text(self.preferences_dialog.font_size_text.clone());
-        self.prefs_typst_path
-            .replace_text(self.preferences.typst_path_override.clone());
+        self.command_palette = false;
+        let Some(link) = prefs_window::prefs_link() else {
+            return;
+        };
+        let snapshot = PrefsSnapshot {
+            draft: self.preferences.clone(),
+            typst_version: self.typst_version.clone(),
+            update: self.typst_update,
+            mode: self.mode,
+        };
+        link.handle.update(move |window, _| window.load(snapshot));
+        link.window.open();
+    }
+
+    fn apply_prefs_command(&mut self, command: PrefsCommand, tx: &mut Tx) -> bool {
+        match command {
+            PrefsCommand::Apply(preferences) => {
+                self.preferences = preferences;
+                self.apply_preferences();
+                true
+            }
+            PrefsCommand::LineNumbers(show) => {
+                self.preferences.show_line_numbers = show;
+                self.editor.set_show_line_numbers(show);
+                true
+            }
+            PrefsCommand::CheckUpdates => {
+                self.check_updates();
+                true
+            }
+            PrefsCommand::Toolchain(path) => {
+                let bus = self.bus.clone();
+                std::thread::spawn(move || {
+                    let probed =
+                        probe(path, ToolchainSource::Explicit).map_err(|error| error.to_string());
+                    bus.push(Note::Toolchain(probed));
+                });
+                let _ = tx;
+                true
+            }
+        }
+    }
+
+    fn mirror_prefs_status(&self) {
+        let Some(link) = prefs_window::prefs_link() else {
+            return;
+        };
+        let version = self.typst_version.clone();
+        let update = self.typst_update;
+        link.handle
+            .update(move |window, _| window.set_status(version, update));
     }
 
     fn apply_preferences(&mut self) {
@@ -1400,6 +1427,8 @@ impl App {
             .set_line_height_ratio(self.preferences.line_height);
         self.editor
             .set_show_line_numbers(self.preferences.show_line_numbers);
+        // `word_wrap` is stored and shown in Preferences. The iced editor never
+        // passed it to LayoutEngine; lines wrap to the pane width.
         if self.preferences.preview_fit_width {
             self.preview.borrow_mut().reset_zoom();
             self.refresh_pages();
@@ -1646,6 +1675,7 @@ impl App {
                 } else {
                     UpdateState::UpToDate
                 };
+                self.mirror_prefs_status();
                 if newer && self.preferences.typst_install_updates {
                     self.install_update();
                 }
@@ -1654,6 +1684,7 @@ impl App {
             Note::Update(Err(error)) => {
                 self.typst_update = UpdateState::Failed;
                 self.compile_error = Some(error);
+                self.mirror_prefs_status();
                 true
             }
             Note::PollLsp => self.poll_lsp(),
@@ -1662,6 +1693,22 @@ impl App {
                 self.editor.flash_range(None);
                 true
             }
+            Note::DirtyClose { tab, choice } => match choice {
+                DirtyCloseChoice::Cancel => false,
+                DirtyCloseChoice::Discard => {
+                    self.finish_close(tab);
+                    true
+                }
+                DirtyCloseChoice::Save => {
+                    self.pending_close = Some(tab);
+                    if tab != self.active {
+                        self.select_document(tab);
+                    }
+                    let force = self.doc().path.is_none();
+                    self.save_dialog(force, tx);
+                    true
+                }
+            },
         }
     }
 
@@ -1713,6 +1760,7 @@ impl App {
 
     fn install_update(&mut self) {
         self.typst_update = UpdateState::Installing;
+        self.mirror_prefs_status();
         let root = DiscoveryOptions::default().managed_root;
         let bus = self.bus.clone();
         std::thread::spawn(move || {
@@ -1747,6 +1795,17 @@ fn startup_file() -> Option<PathBuf> {
         .nth(1)
         .map(PathBuf::from)
         .filter(|path| is_openable_document(path))
+}
+
+fn map_dirty_close(result: rfd::MessageDialogResult) -> DirtyCloseChoice {
+    match result {
+        rfd::MessageDialogResult::Yes => DirtyCloseChoice::Save,
+        rfd::MessageDialogResult::No => DirtyCloseChoice::Discard,
+        rfd::MessageDialogResult::Cancel | rfd::MessageDialogResult::Custom(_) => {
+            DirtyCloseChoice::Cancel
+        }
+        _ => DirtyCloseChoice::Cancel,
+    }
 }
 
 pub fn version_is_newer(latest: &str, current: &str) -> bool {

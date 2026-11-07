@@ -7,14 +7,16 @@ mod app;
 mod document;
 mod lsp;
 mod prefs;
+mod prefs_window;
 mod shell;
 mod view;
 
 use std::path::PathBuf;
 
-use rune::{App as RuneApp, AppSpec};
+use rune::{App as RuneApp, AppSpec, WindowOptions, WindowSpec};
 
 use crate::app::{App, is_openable_document};
+use crate::prefs_window::{PrefsLink, PrefsWindow, install_prefs_link, prefs_view};
 use crate::view::view;
 
 fn main() {
@@ -56,10 +58,23 @@ fn main() {
         ..AppSpec::new("Typheme", (1280.0, 800.0), App::boot, view)
     };
     // Drop Rune's own reading of the document path; boot still sees process args.
-    RuneApp::new(spec)
+    let mut rune = RuneApp::new(spec)
         .on_ime(App::on_ime)
-        .args(std::iter::empty())
-        .run();
+        .args(std::iter::empty());
+    let preferences = RuneApp::new(AppSpec {
+        on_key: Some(PrefsWindow::on_key),
+        ..AppSpec::new("Preferences", (880.0, 640.0), PrefsWindow::boot, prefs_view)
+    })
+    .on_close(PrefsWindow::on_close);
+    let (handle, window) = rune.window(WindowSpec::from_app("preferences", preferences).options(
+        WindowOptions {
+            visible: false,
+            min_size: Some((720.0, 480.0)),
+            ..WindowOptions::default()
+        },
+    ));
+    install_prefs_link(PrefsLink { handle, window });
+    rune.run();
 }
 
 #[cfg(test)]
