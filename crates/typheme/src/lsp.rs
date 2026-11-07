@@ -33,7 +33,17 @@ impl std::fmt::Debug for Outbound {
 
 impl LspClient {
     pub fn start(typst: &Path, typst_version: &str) -> io::Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
+        Self::start_with(std::env::current_exe()?, typst, typst_version)
+    }
+
+    /// `bridge` is the Typheme executable that serves `--lsp-bridge`. The app passes
+    /// its own path; tests pass the built binary because the test harness is not that.
+    pub fn start_with(
+        bridge: impl AsRef<Path>,
+        typst: &Path,
+        typst_version: &str,
+    ) -> io::Result<Self> {
+        let mut child = Command::new(bridge.as_ref())
             .arg("--lsp-bridge")
             .arg(typst)
             .stdin(Stdio::piped())

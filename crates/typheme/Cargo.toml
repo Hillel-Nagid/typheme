@@ -7,6 +7,10 @@ authors.workspace = true
 rust-version.workspace = true
 description = "A native Typst writing app — bilingual-first, writing over IDE chrome."
 
+[lib]
+name = "typheme"
+path = "src/lsp_export.rs"
+
 [[bin]]
 name = "typheme"
 path = "src/main.rs"

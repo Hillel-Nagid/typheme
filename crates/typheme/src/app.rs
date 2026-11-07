@@ -1962,6 +1962,56 @@ fn find_open_seeds_the_selection_and_replace_uses_it() {
 
 #[cfg(test)]
 #[test]
+fn pasting_an_image_inserts_it_into_the_rope() {
+    use rune::{ClipboardContent, ClipboardImage, Env, Runtime};
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer
+            .write_image_data(&[0x0f, 0x5c, 0x61, 0xff])
+            .expect("png pixel");
+    }
+    let image = ClipboardImage::from_png(png_bytes.clone()).expect("clipboard png");
+    let clipboard = rune::clipboard::memory();
+    clipboard.set_content(ClipboardContent::new("").with_image(image));
+    let mut runtime = Runtime::new(
+        App::fixture(),
+        crate::view::view,
+        (1000.0, 700.0),
+        Env {
+            system_dark: false,
+            scale: 1.0,
+        },
+    );
+    runtime.use_clipboard(&clipboard);
+    runtime.on_key = Some(App::on_key);
+    runtime.frame(0.0);
+    runtime.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    let text = runtime.state.doc().session.buffer().as_text();
+    assert!(
+        text.contains("#image(\"assets/pasted-"),
+        "paste should land in the rope, got {text:?}"
+    );
+    let asset = runtime
+        .state
+        .doc()
+        .assets
+        .iter()
+        .find(|asset| asset.path.contains("pasted-"))
+        .expect("pasted asset");
+    assert_eq!(asset.bytes, png_bytes);
+}
+
+#[cfg(test)]
+#[test]
 fn newer_autosave_supersedes_the_older_write() {
     assert!(!autosave_version_is_current(Some(2), 1));
     assert!(autosave_version_is_current(Some(2), 2));
