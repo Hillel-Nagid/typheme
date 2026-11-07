@@ -31,7 +31,11 @@ pub struct EditorSurface {
     show_lines: Cell<bool>,
     ink: Cell<[u8; 4]>,
     paper: Cell<[u8; 4]>,
+    gutter_paper: Cell<[u8; 4]>,
     gutter_ink: Cell<[u8; 4]>,
+    faint: Cell<[u8; 4]>,
+    hairline: Cell<[u8; 4]>,
+    accent: Cell<[u8; 4]>,
     danger: Cell<[u8; 4]>,
     warning: Cell<[u8; 4]>,
     pixels: Pixels,
@@ -54,14 +58,19 @@ impl EditorSurface {
             viewport: Cell::new((640.0, 600.0)),
             font_size: Cell::new(FONT_SIZE_EDITOR),
             show_lines: Cell::new(true),
-            ink: Cell::new(color_bytes(palette.text_primary)),
-            paper: Cell::new(color_bytes(palette.paper_editor)),
-            gutter_ink: Cell::new(color_bytes(palette.text_mute)),
-            danger: Cell::new(color_bytes(palette.danger)),
-            warning: Cell::new(color_bytes(palette.warning)),
+            ink: Cell::new([0; 4]),
+            paper: Cell::new([0; 4]),
+            gutter_paper: Cell::new([0; 4]),
+            gutter_ink: Cell::new([0; 4]),
+            faint: Cell::new([0; 4]),
+            hairline: Cell::new([0; 4]),
+            accent: Cell::new([0; 4]),
+            danger: Cell::new([0; 4]),
+            warning: Cell::new([0; 4]),
             pixels: Pixels::new(),
             goal_x: Cell::new(None),
         };
+        surface.apply_colors(palette);
         surface.paint();
         surface
     }
@@ -108,12 +117,20 @@ impl EditorSurface {
     }
 
     pub fn set_palette(&self, palette: Palette) {
+        self.apply_colors(palette);
+        self.paint();
+    }
+
+    fn apply_colors(&self, palette: Palette) {
         self.ink.set(color_bytes(palette.text_primary));
         self.paper.set(color_bytes(palette.paper_editor));
+        self.gutter_paper.set(gutter_paper(palette));
         self.gutter_ink.set(color_bytes(palette.text_mute));
+        self.faint.set(color_bytes(palette.text_faint));
+        self.hairline.set(color_bytes(palette.hairline));
+        self.accent.set(color_bytes(palette.accent));
         self.danger.set(color_bytes(palette.danger));
         self.warning.set(color_bytes(palette.warning));
-        self.paint();
     }
 
     pub fn flash_range(&self, range: Option<(usize, usize)>) {
@@ -275,6 +292,7 @@ impl EditorSurface {
             &pixmap.pixels,
             (pixmap.width, pixmap.height),
         );
+        self.paint_current_line(&mut rgba, width, height, gutter);
         self.paint_ranges(
             &mut rgba,
             width,
@@ -402,24 +420,75 @@ impl EditorSurface {
         );
     }
 
+    fn paint_current_line(&self, rgba: &mut [u8], width: u32, height: u32, gutter: f32) {
+        if gutter <= 0.5 {
+            return;
+        }
+        let text = self.text();
+        let offset = self.selection.borrow().head_caret().offset;
+        let Some(span) = self
+            .engine
+            .borrow_mut()
+            .source_line_for_offset(self.input(&text, self.layout_width()), offset)
+        else {
+            return;
+        };
+        let scroll = self.scroll_y.get();
+        let mut wash = self.accent.get();
+        wash[3] = 15;
+        fill_rect(
+            rgba,
+            (width, height),
+            (gutter.floor() as i32, (span.top - scroll).floor() as i32),
+            (
+                (width as f32 - gutter).floor().max(0.0) as u32,
+                span.height.ceil().max(1.0) as u32,
+            ),
+            wash,
+        );
+    }
+
     fn paint_gutter(&self, rgba: &mut [u8], width: u32, height: u32, gutter: f32) {
+        if gutter <= 0.5 {
+            return;
+        }
         fill_rect(
             rgba,
             (width, height),
             (0, 0),
             (gutter.floor() as u32, height),
-            self.paper.get(),
+            self.gutter_paper.get(),
+        );
+        fill_rect(
+            rgba,
+            (width, height),
+            (gutter.floor() as i32 - 1, 0),
+            (1, height),
+            self.hairline.get(),
         );
         let text = self.text();
         let scroll = self.scroll_y.get();
         let view_h = self.viewport.get().1;
+        let layout_w = self.layout_width();
+        let current = self
+            .engine
+            .borrow_mut()
+            .source_line_for_offset(
+                self.input(&text, layout_w),
+                self.selection.borrow().head_caret().offset,
+            )
+            .map(|span| span.index);
         let spans = self.engine.borrow_mut().source_lines_in_y(
-            self.input(&text, self.layout_width()),
+            self.input(&text, layout_w),
             scroll,
             scroll + view_h,
         );
-        let ink = self.gutter_ink.get();
         for span in spans {
+            let ink = if current == Some(span.index) {
+                self.gutter_ink.get()
+            } else {
+                self.faint.get()
+            };
             let label = (span.index + 1).to_string();
             let y = (span.top - scroll).floor() as i32 + 4;
             let x = (gutter - 8.0 - label.len() as f32 * 6.0).max(4.0) as i32;
@@ -525,6 +594,19 @@ fn char_class(ch: char) -> u8 {
     } else {
         2
     }
+}
+
+/// Iced mixed the editor paper toward the desk so the gutter reads as a rail.
+fn gutter_paper(palette: Palette) -> [u8; 4] {
+    let paper = color_bytes(palette.paper_editor);
+    let desk = color_bytes(palette.desk);
+    let mix = |page: u8, chrome: u8| (page as f32 * 0.92 + chrome as f32 * 0.08).round() as u8;
+    [
+        mix(paper[0], desk[0]),
+        mix(paper[1], desk[1]),
+        mix(paper[2], desk[2]),
+        255,
+    ]
 }
 
 fn fill(rgba: &mut [u8], color: [u8; 4]) {
@@ -720,6 +802,47 @@ mod tests {
         assert!((gutter_width_for_lines(9) - 40.0).abs() < f32::EPSILON);
         assert!(gutter_width_for_lines(100) > gutter_width_for_lines(9));
         assert!(gutter_width_for_lines(10_000) <= 56.0);
+    }
+
+    #[test]
+    fn long_document_raster_stays_viewport_sized_and_scrolls() {
+        let mut text = String::new();
+        for _ in 0..3_000 {
+            text.push('\n');
+        }
+        text.push_str("HelloMarker\n");
+        let surface = EditorSurface::new(text, Palette::light());
+        surface.set_viewport(0.0, 320.0, 80.0);
+        let (width, height, top) = surface.render();
+        assert_eq!((width, height), (320, 80));
+        assert_eq!(top.len(), 320 * 80 * 4);
+        let content = surface.content_height();
+        assert!(content > 400.0, "document should be taller than the window");
+        surface.set_viewport(content - 80.0, 320.0, 80.0);
+        let (width, height, bottom) = surface.render();
+        assert_eq!((width, height), (320, 80));
+        assert_eq!(bottom.len(), top.len());
+        assert_ne!(top, bottom, "scrolling must repaint a different window");
+    }
+
+    #[test]
+    fn line_numbers_paint_a_gutter_the_page_does_not() {
+        let surface = EditorSurface::new("one\ntwo\nthree\n", Palette::light());
+        surface.set_viewport(0.0, 240.0, 90.0);
+        let gutter = surface.gutter() as usize;
+        assert!(gutter > 8);
+        let (width, _, with) = surface.render();
+        let paper = color_bytes(Palette::light().paper_editor);
+        let rail = with.as_chunks::<4>().0.chunks(width as usize).any(|row| {
+            row[..gutter.min(row.len())]
+                .iter()
+                .any(|pixel| *pixel != paper)
+        });
+        assert!(rail, "gutter should not be the same paper as the page");
+        surface.set_show_line_numbers(false);
+        assert_eq!(surface.gutter(), 0.0);
+        let (_, _, without) = surface.render();
+        assert_ne!(with, without);
     }
 
     #[test]

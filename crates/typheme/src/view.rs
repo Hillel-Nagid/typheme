@@ -386,6 +386,16 @@ fn tab_strip(app: &App, p: Palette) -> rune::El {
     tabs
 }
 
+fn find_bar_key(app: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if event.key == rune::Key::Escape {
+        app.close_find();
+        tx.blur();
+        true
+    } else {
+        false
+    }
+}
+
 fn find_bar(app: &App, p: Palette) -> rune::El {
     let matches = app.doc().find.matches.len();
     let count = if matches == 0 {
@@ -409,6 +419,7 @@ fn find_bar(app: &App, p: Palette) -> rune::El {
                 .single_line()
                 .w(180.0)
                 .on_edit(|app: &mut App| &mut app.find_query)
+                .on_input_key(find_bar_key)
                 .on_input_change(|app: &mut App, tx| app.find_changed(tx))
                 .on_submit(|app: &mut App, tx| app.find_step(true, tx)),
         )
@@ -430,6 +441,7 @@ fn find_bar(app: &App, p: Palette) -> rune::El {
                 .single_line()
                 .w(140.0)
                 .on_edit(|app: &mut App| &mut app.find_replace)
+                .on_input_key(find_bar_key)
                 .on_input_change(|app: &mut App, _| app.replace_changed())
                 .on_submit(|app: &mut App, tx| app.replace_current(tx)),
         )

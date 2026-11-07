@@ -645,8 +645,8 @@ impl App {
         let alt = event.mods.alt;
         if matches!(event.key, Key::Escape) {
             if self.doc().find.open {
-                self.doc_mut().find.open = false;
-                self.sync_editor();
+                self.close_find();
+                tx.blur();
                 return true;
             }
             if self.command_palette {
@@ -898,6 +898,8 @@ impl App {
 
     pub fn close_find(&mut self) {
         self.doc_mut().find.open = false;
+        self.find_query.focused = false;
+        self.find_replace.focused = false;
         self.sync_editor();
     }
 
@@ -1136,11 +1138,13 @@ impl App {
         let versions = Arc::clone(&self.save_versions);
         let bus = self.bus.clone();
         let current = move || {
-            versions
-                .lock()
-                .ok()
-                .and_then(|latest| latest.get(&draft_id).copied())
-                == Some(version)
+            autosave_version_is_current(
+                versions
+                    .lock()
+                    .ok()
+                    .and_then(|latest| latest.get(&draft_id).copied()),
+                version,
+            )
         };
         if let Some(path) = self.doc().path.clone() {
             let text = self.doc().session.buffer().as_text();
@@ -1348,14 +1352,26 @@ impl App {
     }
 
     fn open_find(&mut self, replace: bool) {
+        // Find and replace share one bar. Iced focused the query either way.
+        let _ = replace;
         self.doc_mut().find.open = true;
+        let selected = self.doc().session.selection().range();
+        if selected.start != selected.end {
+            let text = self.doc().session.buffer().as_text();
+            let chars: Vec<char> = text.chars().collect();
+            if selected.end <= chars.len() {
+                let query: String = chars[selected.start..selected.end].iter().collect();
+                if !query.contains('\n') {
+                    self.doc_mut().update_find(query);
+                }
+            }
+        }
         let query = self.doc().find.query.clone();
         let replacement = self.doc().find.replacement.clone();
         self.find_query.replace_text(query);
         self.find_replace.replace_text(replacement);
-        if replace && self.find_replace.text.is_empty() {
-            self.find_replace.replace_text("");
-        }
+        self.find_replace.focused = false;
+        self.find_query.focused = true;
         self.sync_editor();
     }
 
@@ -1825,6 +1841,10 @@ pub fn should_autosave_to_disk(autosave_enabled: bool, has_path: bool) -> bool {
     autosave_enabled && has_path
 }
 
+fn autosave_version_is_current(latest: Option<u64>, version: u64) -> bool {
+    latest == Some(version)
+}
+
 /// Headless check: a Hebrew keystroke lands in the rope and the viewport raster
 /// is not blank paper.
 #[cfg(test)]
@@ -1856,4 +1876,94 @@ pub fn typing_updates_buffer_and_raster() {
     let (_w, _h, rgba) = runtime.state.editor.render();
     let paper = typheme_ui::tokens::color_bytes(Palette::light().paper_editor);
     assert!(rgba.as_chunks::<4>().0.iter().any(|px| *px != paper));
+}
+
+#[cfg(test)]
+#[test]
+fn find_open_seeds_the_selection_and_replace_uses_it() {
+    use rune::{Env, Runtime};
+    let mut runtime = Runtime::new(
+        App::fixture(),
+        crate::view::view,
+        (1000.0, 700.0),
+        Env {
+            system_dark: false,
+            scale: 1.0,
+        },
+    );
+    runtime.on_key = Some(App::on_key);
+    runtime.frame(0.0);
+    runtime.update(|app, _| {
+        app.doc_mut().session.insert("FINDTOKEN\nsecond line\n");
+        let full = app.doc().session.buffer().as_text();
+        let byte = full.find("FINDTOKEN").expect("token");
+        let start = full[..byte].chars().count();
+        app.doc_mut().session.select(
+            start,
+            typheme_editor::Caret::new(
+                start + "FINDTOKEN".chars().count(),
+                typheme_editor::Affinity::After,
+            ),
+        );
+    });
+    runtime.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.doc().find.query, "FINDTOKEN");
+    assert_eq!(runtime.state.find_query.text, "FINDTOKEN");
+    assert!(runtime.state.find_query.focused);
+    let focused = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key);
+    assert_eq!(focused.as_deref(), Some("find-query"));
+
+    runtime.update(|app, _| {
+        let full = app.doc().session.buffer().as_text();
+        let start_byte = full.find("FINDTOKEN").expect("token");
+        let end_byte = full.find("second").expect("second") + "second".len();
+        let start = full[..start_byte].chars().count();
+        let end = full[..end_byte].chars().count();
+        app.doc_mut().session.select(
+            start,
+            typheme_editor::Caret::new(end, typheme_editor::Affinity::After),
+        );
+    });
+    runtime.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.0);
+    assert_eq!(
+        runtime.state.doc().find.query,
+        "FINDTOKEN",
+        "a selection that crosses a newline must not replace the query"
+    );
+
+    runtime.update(|app, tx| {
+        app.find_replace.replace_text("REPLACED");
+        app.replace_current(tx);
+    });
+    let text = runtime.state.doc().session.buffer().as_text();
+    assert!(text.contains("REPLACED"), "{text}");
+    assert!(!text.contains("FINDTOKEN"), "{text}");
+
+    runtime.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.0);
+    assert!(!runtime.state.doc().find.open);
+    assert!(!runtime.state.find_query.focused);
+}
+
+#[cfg(test)]
+#[test]
+fn newer_autosave_supersedes_the_older_write() {
+    assert!(!autosave_version_is_current(Some(2), 1));
+    assert!(autosave_version_is_current(Some(2), 2));
+    assert!(!autosave_version_is_current(None, 2));
 }

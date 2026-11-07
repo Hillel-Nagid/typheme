@@ -355,6 +355,40 @@ mod tests {
     }
 
     #[test]
+    fn click_maps_to_the_nearest_source_offset() {
+        let mut preview = PreviewModel::new();
+        preview.set_pages(
+            1,
+            &[page(100.0, 200.0, None, &[1])],
+            &[
+                SourceRegion {
+                    start_char: 4,
+                    end_char: 8,
+                    page: 0,
+                    x: 10.0,
+                    y: 20.0,
+                    width: 30.0,
+                    height: 12.0,
+                },
+                SourceRegion {
+                    start_char: 40,
+                    end_char: 50,
+                    page: 0,
+                    x: 10.0,
+                    y: 80.0,
+                    width: 30.0,
+                    height: 12.0,
+                },
+            ],
+            None,
+            FollowMode::Live,
+        );
+        preview.viewport = (132.0, 180.0);
+        assert_eq!(preview.source_offset_at(20.0, 24.0), Some(4));
+        assert_eq!(preview.source_offset_at(20.0, 84.0), Some(40));
+    }
+
+    #[test]
     fn frozen_ignores_viewport_scroll_updates() {
         let mut preview = PreviewModel::new();
         preview.follow = FollowMode::Frozen;
