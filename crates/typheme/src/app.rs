@@ -919,7 +919,11 @@ impl App {
                 true
             }
             Key::Enter => {
-                self.insert("\n", tx);
+                if self.completions.is_empty() {
+                    self.insert("\n", tx);
+                } else {
+                    self.accept_completion(self.completion_index, tx);
+                }
                 true
             }
             Key::Tab => {

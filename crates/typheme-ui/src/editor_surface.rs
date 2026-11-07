@@ -240,6 +240,24 @@ impl EditorSurface {
         self.content_h.set(height.max(1.0));
     }
 
+    /// Where a completion box should sit: just under the caret, in the editor's
+    /// content coordinates (gutter included, not scrolled away).
+    pub fn caret_popup_origin(&self) -> (f32, f32) {
+        let text = self.text();
+        let width = self.layout_width();
+        let mut rect = self.engine.borrow_mut().caret_rect(
+            self.input(&text, width),
+            self.selection.borrow().head_caret(),
+        );
+        let scale = self.device();
+        rect.x /= scale;
+        rect.y /= scale;
+        rect.height /= scale;
+        let x = (self.gutter() + rect.x).max(0.0);
+        let y = rect.y + rect.height;
+        (x, y)
+    }
+
     pub fn scroll_for_caret(&self) -> Option<f32> {
         let text = self.text();
         let width = self.layout_width();

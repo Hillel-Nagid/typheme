@@ -153,7 +153,10 @@ fn editor_pane(app: &App, kit: &Kit, p: Palette) -> rune::El {
                                 .on_drag(|app: &mut App, drag, tx| app.editor_drag(drag, tx)),
                         );
                         if !app.completions.is_empty() {
-                            sheet = sheet.child(completion_popup(app, kit).absolute(8.0, 8.0));
+                            let (x, y) = app.editor.caret_popup_origin();
+                            let room = (app.editor.viewport_size().0 - 220.0).max(0.0);
+                            sheet = sheet
+                                .child(completion_popup(app, kit).absolute(x.min(room), y + 2.0));
                         }
                         sheet
                     }),

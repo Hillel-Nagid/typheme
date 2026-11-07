@@ -34,7 +34,9 @@ pub fn completions(text: &str, offset: usize) -> Vec<Completion> {
     }
     if math {
         push_matching(&mut out, MATH_FUNCS, &prefix);
-        push_matching(&mut out, SYMBOLS, &prefix);
+        // Names complete to the word. The glyph is a separate symbol row and
+        // is not what `alp` inserts on its own.
+        push_matching(&mut out, SYMBOL_WORDS, &prefix);
     }
     out.truncate(12);
     out
@@ -274,89 +276,170 @@ const MATH_FUNCS: &[Completion] = &[
     },
 ];
 
-const SYMBOLS: &[Completion] = &[
+/// The word a prefix such as `alp` offers. Accepting it inserts that word.
+const SYMBOL_WORDS: &[Completion] = &[
     Completion {
         label: "alpha",
-        insert: "α",
+        insert: "alpha",
     },
     Completion {
         label: "beta",
-        insert: "β",
+        insert: "beta",
     },
     Completion {
         label: "gamma",
-        insert: "γ",
+        insert: "gamma",
     },
     Completion {
         label: "delta",
-        insert: "δ",
+        insert: "delta",
     },
     Completion {
         label: "epsilon",
-        insert: "ε",
+        insert: "epsilon",
     },
     Completion {
         label: "lambda",
-        insert: "λ",
+        insert: "lambda",
     },
     Completion {
         label: "mu",
-        insert: "μ",
+        insert: "mu",
     },
     Completion {
         label: "pi",
-        insert: "π",
+        insert: "pi",
     },
     Completion {
         label: "sigma",
-        insert: "σ",
+        insert: "sigma",
     },
     Completion {
         label: "omega",
-        insert: "ω",
+        insert: "omega",
     },
     Completion {
         label: "theta",
-        insert: "θ",
+        insert: "theta",
     },
     Completion {
         label: "phi",
-        insert: "φ",
-    },
-    Completion {
-        label: "∑ sum",
-        insert: "∑",
-    },
-    Completion {
-        label: "∫ integral",
-        insert: "∫",
+        insert: "phi",
     },
     Completion {
         label: "arrow.r",
-        insert: "→",
+        insert: "arrow.r",
     },
     Completion {
         label: "arrow.l",
-        insert: "←",
+        insert: "arrow.l",
     },
     Completion {
         label: "equiv",
-        insert: "≡",
+        insert: "equiv",
     },
     Completion {
         label: "approx",
-        insert: "≈",
+        insert: "approx",
     },
     Completion {
         label: "neq",
-        insert: "≠",
+        insert: "neq",
     },
     Completion {
         label: "times",
-        insert: "×",
+        insert: "times",
     },
     Completion {
         label: "infinity",
+        insert: "infinity",
+    },
+];
+
+/// Glyphs for an accepted symbol row. They do not match the prefix `alp`.
+const SYMBOLS: &[Completion] = &[
+    Completion {
+        label: "α",
+        insert: "α",
+    },
+    Completion {
+        label: "β",
+        insert: "β",
+    },
+    Completion {
+        label: "γ",
+        insert: "γ",
+    },
+    Completion {
+        label: "δ",
+        insert: "δ",
+    },
+    Completion {
+        label: "ε",
+        insert: "ε",
+    },
+    Completion {
+        label: "λ",
+        insert: "λ",
+    },
+    Completion {
+        label: "μ",
+        insert: "μ",
+    },
+    Completion {
+        label: "π",
+        insert: "π",
+    },
+    Completion {
+        label: "σ",
+        insert: "σ",
+    },
+    Completion {
+        label: "ω",
+        insert: "ω",
+    },
+    Completion {
+        label: "θ",
+        insert: "θ",
+    },
+    Completion {
+        label: "φ",
+        insert: "φ",
+    },
+    Completion {
+        label: "∑",
+        insert: "∑",
+    },
+    Completion {
+        label: "∫",
+        insert: "∫",
+    },
+    Completion {
+        label: "→",
+        insert: "→",
+    },
+    Completion {
+        label: "←",
+        insert: "←",
+    },
+    Completion {
+        label: "≡",
+        insert: "≡",
+    },
+    Completion {
+        label: "≈",
+        insert: "≈",
+    },
+    Completion {
+        label: "≠",
+        insert: "≠",
+    },
+    Completion {
+        label: "×",
+        insert: "×",
+    },
+    Completion {
+        label: "∞",
         insert: "∞",
     },
 ];
@@ -442,8 +525,14 @@ mod tests {
         let math = "$ alp";
         let symbols = completions(math, math.chars().count());
         assert!(
-            symbols.iter().any(|item| item.insert == "α"),
-            "alpha should complete inside math, got {symbols:?}"
+            symbols.iter().any(|item| item.label == "alpha"),
+            "alpha should be offered inside math, got {symbols:?}"
+        );
+        assert!(
+            symbols
+                .iter()
+                .all(|item| item.label != "alpha" || item.insert == "alpha"),
+            "alp must offer the word alpha, not the glyph, got {symbols:?}"
         );
         let cases = "$ ca";
         let funcs = completions(cases, cases.chars().count());
@@ -458,6 +547,27 @@ mod tests {
         assert!(
             completions("also", 2).is_empty(),
             "content-mode words are not symbol completions"
+        );
+    }
+
+    #[test]
+    fn alp_offers_alpha_and_does_not_insert_the_glyph() {
+        let source = "$ alp";
+        let end = source.chars().count();
+        assert!(
+            !source.contains('α'),
+            "the typed prefix is still the letters alp"
+        );
+        let offered = completions(source, end);
+        let alpha = offered
+            .iter()
+            .find(|item| item.label == "alpha")
+            .expect("alp offers the word alpha");
+        assert_eq!(alpha.insert, "alpha");
+        assert_ne!(alpha.insert, "α");
+        assert!(
+            offered.iter().all(|item| item.insert != "α"),
+            "querying completions must not produce the glyph, got {offered:?}"
         );
     }
 
