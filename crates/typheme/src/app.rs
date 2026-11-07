@@ -131,6 +131,7 @@ enum Note {
     },
     Update(Result<(String, bool), String>),
     PollLsp,
+    #[cfg(windows)]
     PollOpen,
     LspReady(Result<LspClient, String>),
     ClearFlash,
@@ -203,10 +204,18 @@ impl App {
             palette,
         ));
         let discovery = DiscoveryOptions::default();
+        let bus = Bus::new();
         let (backend, typst_version, lsp, launch_install) = match discover(&discovery) {
             Ok(Some(toolchain)) => {
                 let version = toolchain.version.clone();
-                let lsp = LspClient::start(&toolchain.executable, &version).ok();
+                let notify = bus.clone();
+                let lsp = LspClient::start_watching(
+                    std::env::current_exe().unwrap_or(toolchain.executable.clone()),
+                    &toolchain.executable,
+                    &version,
+                    move || notify.push(Note::PollLsp),
+                )
+                .ok();
                 match SidecarBackend::new(toolchain) {
                     Ok(sidecar) => (ProductionBackend::Sidecar(sidecar), version, lsp, false),
                     Err(_) => (
@@ -276,7 +285,7 @@ impl App {
             symbol_query: TextEdit::new(""),
             diag_filter: TextEdit::new(""),
             preview_nav_lock: false,
-            bus: Bus::new(),
+            bus,
             spell_ticket: 0,
             save_versions: Arc::new(Mutex::new(HashMap::new())),
             last_title: String::new(),
@@ -302,20 +311,17 @@ impl App {
 
     pub fn setup(&mut self, waker: Waker) {
         self.bus.set_waker(waker.clone());
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(350));
-                bus.push(Note::PollLsp);
-            }
-        });
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(400));
-                bus.push(Note::PollOpen);
-            }
-        });
+        // Diagnostics wake the UI themselves. Open-file handoff is a Windows pipe.
+        #[cfg(windows)]
+        {
+            let bus = self.bus.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(400));
+                    bus.push(Note::PollOpen);
+                }
+            });
+        }
         let _ = waker;
     }
 
@@ -1115,9 +1121,15 @@ impl App {
         };
         self.lsp_starting = true;
         let bus = self.bus.clone();
+        let notify = bus.clone();
         std::thread::spawn(move || {
-            let started = LspClient::start(&toolchain.executable, &toolchain.version)
-                .map_err(|error| error.to_string());
+            let started = LspClient::start_watching(
+                std::env::current_exe().unwrap_or(toolchain.executable.clone()),
+                &toolchain.executable,
+                &toolchain.version,
+                move || notify.push(Note::PollLsp),
+            )
+            .map_err(|error| error.to_string());
             bus.push(Note::LspReady(started));
         });
     }
@@ -1857,6 +1869,7 @@ impl App {
                 true
             }
             Note::PollLsp => self.poll_lsp(),
+            #[cfg(windows)]
             Note::PollOpen => self.poll_open(),
             Note::ClearFlash => {
                 self.editor.flash_range(None);
@@ -1898,6 +1911,7 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     fn poll_open(&mut self) -> bool {
         let paths = shell::take_incoming();
         if paths.is_empty() {
@@ -1911,7 +1925,14 @@ impl App {
 
     fn apply_toolchain(&mut self, toolchain: TypstToolchain) {
         self.typst_version = toolchain.version.clone();
-        self.lsp = LspClient::start(&toolchain.executable, &toolchain.version).ok();
+        let notify = self.bus.clone();
+        self.lsp = LspClient::start_watching(
+            std::env::current_exe().unwrap_or(toolchain.executable.clone()),
+            &toolchain.executable,
+            &toolchain.version,
+            move || notify.push(Note::PollLsp),
+        )
+        .ok();
         self.lsp_pair = self
             .lsp
             .as_ref()

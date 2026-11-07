@@ -170,7 +170,17 @@ impl EditorSurface {
         find_matches: &[Range<usize>],
         occurrences: &[Range<usize>],
     ) {
-        if self.text.borrow().as_str() != text {
+        let text_changed = self.text.borrow().as_str() != text;
+        let same = !text_changed
+            && *self.selection.borrow() == selection
+            && self.diagnostics.borrow().as_slice() == diagnostics
+            && self.spelling.borrow().as_slice() == spelling
+            && self.find_matches.borrow().as_slice() == find_matches
+            && self.occurrences.borrow().as_slice() == occurrences;
+        if same {
+            return;
+        }
+        if text_changed {
             *self.text.borrow_mut() = text.to_owned();
             self.epoch.set(self.epoch.get().wrapping_add(1));
         }

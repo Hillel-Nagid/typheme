@@ -32,17 +32,33 @@ impl std::fmt::Debug for Outbound {
 }
 
 impl LspClient {
+    #[allow(dead_code)]
     pub fn start(typst: &Path, typst_version: &str) -> io::Result<Self> {
         Self::start_with(std::env::current_exe()?, typst, typst_version)
     }
 
     /// `bridge` is the Typheme executable that serves `--lsp-bridge`. The app passes
     /// its own path; tests pass the built binary because the test harness is not that.
+    #[allow(dead_code)]
     pub fn start_with(
         bridge: impl AsRef<Path>,
         typst: &Path,
         typst_version: &str,
     ) -> io::Result<Self> {
+        Self::start_watching(bridge, typst, typst_version, || {})
+    }
+
+    /// Like [`Self::start_with`], and calls `on_diagnostics` when a diagnostic
+    /// snapshot arrives so the UI thread does not have to poll.
+    pub fn start_watching<F>(
+        bridge: impl AsRef<Path>,
+        typst: &Path,
+        typst_version: &str,
+        on_diagnostics: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn() + Send + 'static,
+    {
         let mut child = Command::new(bridge.as_ref())
             .arg("--lsp-bridge")
             .arg(typst)
@@ -62,7 +78,7 @@ impl LspClient {
             .ok_or_else(|| io::Error::other("LSP bridge stdout unavailable"))?;
         let snapshot = Arc::new(Mutex::new(None));
         let reader_snapshot = Arc::clone(&snapshot);
-        std::thread::spawn(move || read_bridge_output(stdout, reader_snapshot));
+        std::thread::spawn(move || read_bridge_output(stdout, reader_snapshot, on_diagnostics));
 
         let mut startup = stdin;
         let mut next_id = 1u64;
@@ -335,7 +351,11 @@ fn parse_short_diagnostics(stderr: &str) -> Vec<WireDiagnostic> {
         .collect()
 }
 
-fn read_bridge_output(stdout: impl Read, snapshot: Arc<Mutex<Option<DiagnosticSnapshot>>>) {
+fn read_bridge_output(
+    stdout: impl Read,
+    snapshot: Arc<Mutex<Option<DiagnosticSnapshot>>>,
+    on_diagnostics: impl Fn(),
+) {
     let mut reader = BufReader::new(stdout);
     while let Ok(Some(message)) = read_message(&mut reader) {
         if message.get("method").and_then(Value::as_str) != Some("textDocument/publishDiagnostics")
@@ -350,6 +370,8 @@ fn read_bridge_output(stdout: impl Read, snapshot: Arc<Mutex<Option<DiagnosticSn
                 version: params.version.unwrap_or(0),
                 diagnostics: params.diagnostics,
             });
+            drop(slot);
+            on_diagnostics();
         }
     }
 }

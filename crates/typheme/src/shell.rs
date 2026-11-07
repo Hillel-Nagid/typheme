@@ -3,10 +3,13 @@
 //! A second launch forwards its document path to the running process and exits.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::Mutex;
 
+#[cfg(windows)]
 static INCOMING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+#[cfg(windows)]
 pub fn take_incoming() -> Vec<PathBuf> {
     INCOMING
         .lock()
